@@ -13,6 +13,7 @@ router = APIRouter()
 
 REORDER_CONFIG_FILE = "reorder_products.json"  # 상품별 리드타임/안전재고 수동 설정
 VENDOR_MAP_FILE = "product_vendor_map.json"  # E상인 매입 전표 엑셀에서 자동 추출한 상품→매입처(빈도 최다 거래처) 매핑
+VENDOR_OVERRIDE_FILE = "vendor_override.json"  # 자동 매칭이 틀렸을 때 사람이 직접 지정한 상품→매입처 (항상 최우선)
 ESANGIN_BACKUP_FILE = "esangin_backup.json"    # EsanginStock 탭을 열 때마다 server.py가 덮어쓰는 실 재고 백업
 # 발주 제안 수량 계산 기준(목표 재고일수) — 여러 기기/브라우저에서 같은 값을 보도록 localStorage 대신 서버에 저장
 REORDER_SETTINGS_FILE = "reorder_settings.json"
@@ -84,6 +85,10 @@ class OnDemandToggleIn(BaseModel):
     on_demand: bool
 
 
+class VendorOverrideIn(BaseModel):
+    vendor: str
+
+
 def _load_vendor_map() -> dict[str, str]:
     """E상인 매입 전표 엑셀에서 자동 추출한 상품명 → 매입처(빈도 최다 거래처) 매핑을 읽는다.
     파일이 없으면 빈 dict(모든 상품 매입처 미상)."""
@@ -105,6 +110,38 @@ def _match_vendor(name: str, vendor_map: dict[str, str]) -> str | None:
         if vname and (vname in name or name in vname):
             return vendor
     return None
+
+
+def _load_vendor_overrides() -> dict[str, str]:
+    """자동 매칭(실시간 매입전표 / product_vendor_map.json)이 틀렸을 때 사람이 직접 지정한
+    상품명→매입처. 정확히 일치하는 상품명에 대해서만 적용(부분매칭 없음 — 드롭다운으로 정확한
+    상품을 골라 저장하므로 모호할 이유가 없음)."""
+    if not os.path.exists(VENDOR_OVERRIDE_FILE):
+        return {}
+    try:
+        with open(VENDOR_OVERRIDE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_vendor_overrides(overrides: dict[str, str]):
+    with open(VENDOR_OVERRIDE_FILE, "w", encoding="utf-8") as f:
+        json.dump(overrides, f, ensure_ascii=False, indent=2)
+
+
+def _resolve_vendor(
+    name: str,
+    vendor_overrides: dict[str, str],
+    vendor_map: dict[str, str],
+    live_vendor_by_name: dict[str, str] | None = None,
+) -> str | None:
+    """매입처 결정 우선순위: 사람이 직접 지정한 값 > 최근 매입전표(DB 실시간) > 과거 스냅샷 매칭."""
+    if name in vendor_overrides:
+        return vendor_overrides[name]
+    if live_vendor_by_name and name in live_vendor_by_name:
+        return live_vendor_by_name[name]
+    return _match_vendor(name, vendor_map)
 
 
 def _load_configs() -> list[dict]:
@@ -233,6 +270,7 @@ def list_on_demand():
             spec_by_name[nm] = str(item.get("spec", "")).strip()
 
     vendor_map = _load_vendor_map()
+    vendor_overrides = _load_vendor_overrides()
 
     data = []
     for c in configs:
@@ -243,11 +281,63 @@ def list_on_demand():
             "id": c.get("id"),
             "product_name": name,
             "spec": spec_by_name.get(name, ""),
-            "vendor": _match_vendor(name, vendor_map) or "",
+            "vendor": _resolve_vendor(name, vendor_overrides, vendor_map) or "",
             "on_demand_since": c.get("on_demand_since", ""),
         })
     data.sort(key=lambda d: d["product_name"])
     return {"status": "success", "data": data}
+
+
+# ==========================================
+# 🏷️ 매입처 수동 지정(오버라이드) — 자동 매칭(실시간 매입전표/과거 스냅샷)이 틀렸을 때
+#   사람이 직접 지정한 값을 항상 최우선으로 쓴다. 재발주 알림/저재고 탭 양쪽에서 쓴다.
+# ==========================================
+@router.get("/api/reorder/vendor-overrides")
+def list_vendor_overrides():
+    overrides = _load_vendor_overrides()
+    data = [{"product_name": k, "vendor": v} for k, v in overrides.items()]
+    data.sort(key=lambda d: d["product_name"])
+    return {"status": "success", "data": data}
+
+
+@router.put("/api/reorder/vendor-overrides/{product_name}")
+def upsert_vendor_override(product_name: str, payload: VendorOverrideIn):
+    name = product_name.strip()
+    vendor = payload.vendor.strip()
+    if not name:
+        return {"status": "error", "message": "상품명이 없습니다."}
+    if not vendor:
+        return {"status": "error", "message": "매입처를 입력해주세요."}
+    with _lock:
+        overrides = _load_vendor_overrides()
+        overrides[name] = vendor
+        _save_vendor_overrides(overrides)
+    return {"status": "success", "data": {"product_name": name, "vendor": vendor}}
+
+
+@router.delete("/api/reorder/vendor-overrides/{product_name}")
+def delete_vendor_override(product_name: str):
+    name = product_name.strip()
+    with _lock:
+        overrides = _load_vendor_overrides()
+        if name not in overrides:
+            return {"status": "error", "message": "지정된 매입처가 없습니다."}
+        del overrides[name]
+        _save_vendor_overrides(overrides)
+    return {"status": "success"}
+
+
+@router.get("/api/reorder/vendor-list")
+def get_vendor_list():
+    """매입처 수정 UI 드롭다운용 — 알려진 매입처 이름을 한 데 모아 중복 제거해 돌려준다
+    (과거 스냅샷 매핑 + 최근 90일 실제 매입전표 거래처 + 지금까지 사람이 직접 지정한 값)."""
+    vendor_map = _load_vendor_map()
+    overrides = _load_vendor_overrides()
+    _, recent_vendors = _fetch_recent_vendor_data()
+    names = set(vendor_map.values()) | set(overrides.values()) | set(recent_vendors or [])
+    names.discard("")
+    names.discard(None)
+    return {"status": "success", "data": sorted(names, key=lambda v: v)}
 
 
 def _load_settings() -> dict:
@@ -569,6 +659,7 @@ def _compute_alerts_from_db_sales(
 ) -> list[dict]:
     """실제 saleticketlist 판매량 기반 (요구사항 1~5): 최근 30일 판매 없는 상품은 알림 대상에서 제외."""
     vendor_map = _load_vendor_map()
+    vendor_overrides = _load_vendor_overrides()
     live_vendor_by_name = live_vendor_by_name or {}
     stock_by_name: dict[str, float] = {}
     spec_by_name: dict[str, str] = {}
@@ -634,7 +725,7 @@ def _compute_alerts_from_db_sales(
             "id": name,
             "product_name": name,
             "spec": spec_by_name.get(name, ""),
-            "vendor": live_vendor_by_name.get(name) or _match_vendor(name, vendor_map),
+            "vendor": _resolve_vendor(name, vendor_overrides, vendor_map, live_vendor_by_name),
             "current_stock": stock,
             "sales_30d": round(sales_30d, 1),
             "sales_cycle_days": cycle_days,
@@ -669,6 +760,8 @@ def _compute_alerts_fallback_estimate(stock_items: list[dict], configs: list[dic
     """
     today = date.today()
     alerts = []
+    vendor_map = _load_vendor_map()
+    vendor_overrides = _load_vendor_overrides()
 
     for item in stock_items:
         name = str(item.get("name", "")).strip()
@@ -695,6 +788,7 @@ def _compute_alerts_fallback_estimate(stock_items: list[dict], configs: list[dic
             "id": f"{name}_{spec}",
             "product_name": name,
             "spec": spec,
+            "vendor": _resolve_vendor(name, vendor_overrides, vendor_map),
             "current_stock": stock,
             "sales_30d": None,  # 폴백 모드에선 실판매량을 모름 (추정치만 제공)
             "sales_cycle_days": cycle_days,
@@ -779,6 +873,70 @@ def _compute_deadstocks(stock_items: list[dict]) -> list[dict]:
             deadstocks.append({**base_entry, "reason": "no_sales_record", "days_since_last_sale": None})
     deadstocks.sort(key=lambda d: -(d["days_since_last_sale"] if d["days_since_last_sale"] is not None else 10**9))
     return deadstocks
+
+
+def _compute_all_stock_list(stock_items: list[dict], configs: list[dict]) -> list[dict]:
+    """판매량/소진일수와 무관하게, E상인 등록 상품 전체의 "현재 재고"만 뽑아낸다.
+    (재고 10박스 이하 전체 조회용 — 박스 환산은 프론트의 parseBoxUnit()이 그대로 재사용해서 처리하므로
+    여기서는 순수 재고 수치만 내려준다.) 판매 DB 조회가 전혀 필요 없어 /api/reorder-alerts보다도 가볍다.
+    """
+    vendor_map = _load_vendor_map()
+    vendor_overrides = _load_vendor_overrides()
+    stock_by_name: dict[str, float] = {}
+    spec_by_name: dict[str, str] = {}
+    _spec_pick_score: dict[str, float] = {}
+    for item in stock_items:
+        name = str(item.get("name", "")).strip()
+        if not name or _is_excluded(name):
+            continue
+        config = _match_config(name, configs)
+        if config.get("on_demand"):
+            continue  # 당일매입형 - 재고를 미리 안 쌓아두는 정상 운영 방식이라 대상 아님
+        try:
+            stock = float(item.get("stock", 0) or 0)
+        except (TypeError, ValueError):
+            stock = 0
+        stock_by_name[name] = stock_by_name.get(name, 0) + stock
+        spec = str(item.get("spec", "") or "").strip()
+        if spec:
+            score = abs(stock_by_name[name])
+            if name not in spec_by_name or score > _spec_pick_score.get(name, -1.0):
+                spec_by_name[name] = spec
+                _spec_pick_score[name] = score
+
+    products = [
+        {
+            "id": name,
+            "product_name": name,
+            "spec": spec_by_name.get(name, ""),
+            "vendor": _resolve_vendor(name, vendor_overrides, vendor_map),
+            "current_stock": stock,
+        }
+        for name, stock in stock_by_name.items()
+    ]
+    products.sort(key=lambda p: p["current_stock"])
+    return products
+
+
+# ==========================================
+# 📦 재고 10박스 이하 전체 조회 (판매/소진일수 필터 없이 순수 재고량 기준)
+# ==========================================
+@router.get("/api/reorder/all-stock")
+def get_all_stock():
+    stock_items, error = _load_esangin_items()
+    if error:
+        return {"error": error}
+
+    last_updated = _esangin_last_updated()
+    with _lock:
+        configs = _load_configs()
+
+    products = _compute_all_stock_list(stock_items, configs)
+
+    return {
+        "last_updated": last_updated,
+        "products": products,
+    }
 
 
 # ==========================================

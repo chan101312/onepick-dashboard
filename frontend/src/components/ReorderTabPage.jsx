@@ -4,6 +4,8 @@ import { signature, parseBoxUnit, formatQtyWithBox } from './reorderAlertUtils';
 import Pagination from './Pagination';
 import { Emoji, EmojiText } from './Icons';
 import ReorderExclusionList from './ReorderExclusionList';
+import VendorEditCell from './VendorEditCell';
+import LowStockAllList from './LowStockAllList';
 
 // 시급도 배지(URGENT/WARNING/NOTICE)는 지금처럼 진한 빨강/주황/회색 계열을 유지한다 — 이건 문제없었음.
 // 카드 배경은 더 이상 시급도 색으로 물들이지 않는다: 카드가 5~60개씩 쌓이면 배경색이 화면 전체를
@@ -60,11 +62,16 @@ const ACTION_CHIP_BORDER = 'rgba(21, 101, 192, 0.35)';
 
 // 간결 요약 보기(표 형태)용 셀 스타일 — 카드 뷰와 별개로, 136개를 한눈에 훑는 밀도로 맞춘다.
 const SUMMARY_TH = {
-  padding: '8px 10px', textAlign: 'left', fontWeight: 700, color: 'var(--text-3)',
+  padding: '10px 10px', textAlign: 'left', fontWeight: 700, color: 'var(--text-3)',
   fontSize: '12px', borderBottom: '1px solid var(--border)', whiteSpace: 'nowrap',
   position: 'sticky', top: 0, background: 'var(--surface-2)', zIndex: 1,
 };
-const SUMMARY_TD = { padding: '6px 10px', color: 'var(--text)', verticalAlign: 'top' };
+const SUMMARY_TD = { padding: '11px 10px', color: 'var(--text)', verticalAlign: 'top' };
+// 상품명/규격/매입처는 표에서 실제로 읽어야 하는 핵심 텍스트라, 숫자/배지 컬럼과 균형을 맞추면서도
+// 눈에 띄게 키운다 (숫자 컬럼은 이미 자체 fontWeight/색으로 강조돼 있어 건드리지 않음).
+const SUMMARY_TD_NAME = { ...SUMMARY_TD, fontSize: '16px', fontWeight: 600 };
+const SUMMARY_TD_SPEC = { ...SUMMARY_TD, fontSize: '15px', color: 'var(--text-3)' };
+const SUMMARY_TD_VENDOR = { ...SUMMARY_TD, fontSize: '15px', color: 'var(--text-3)' };
 
 const SORT_OPTIONS = [
   { key: 'stock_asc', label: '재고 적은 순' },
@@ -150,6 +157,26 @@ function ReorderAlertBanner({ onUrgentCountChange } = {}) {
   const [summaryCopyMsg, setSummaryCopyMsg] = useState('');
   const [excludeMsg, setExcludeMsg] = useState(null); // { type: 'ok' | 'error', text }
   const [busyPulse, setBusyPulse] = useState(false); // 정렬/매입처 필터 변경 시 잠깐 로딩 스피너 표시용
+  const [vendorOptions, setVendorOptions] = useState([]);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/reorder/vendor-list`, {
+          headers: { 'ngrok-skip-browser-warning': '69420' },
+        });
+        const result = await res.json();
+        if (result.status === 'success') setVendorOptions(Array.isArray(result.data) ? result.data : []);
+      } catch (e) {
+        console.error('매입처 목록 조회 실패', e);
+      }
+    })();
+  }, []);
+
+  // 매입처 수정 저장 성공 시 전체 재조회 없이 해당 상품의 vendor만 낙관적으로 갱신
+  const handleVendorSaved = (productName, vendor) => {
+    setAlerts((prev) => prev.map((a) => (a.product_name === productName ? { ...a, vendor } : a)));
+  };
 
   // "발주 완료" 숨김 상태는 localStorage 대신 서버(reorder_dismissed.json)에 저장 — 기기 간 일관성.
   useEffect(() => {
@@ -981,9 +1008,11 @@ function ReorderAlertBanner({ onUrgentCountChange } = {}) {
                         const qty = getQtyValue(a);
                         return (
                           <tr key={a.id} style={{ borderTop: '1px solid var(--border)' }}>
-                            <td style={SUMMARY_TD}>{a.product_name}</td>
-                            <td style={{ ...SUMMARY_TD, color: 'var(--text-3)' }}>{a.spec || '-'}</td>
-                            <td style={{ ...SUMMARY_TD, color: 'var(--text-3)' }}>{a.vendor || '미상'}</td>
+                            <td style={SUMMARY_TD_NAME}>{a.product_name}</td>
+                            <td style={SUMMARY_TD_SPEC}>{a.spec || '-'}</td>
+                            <td style={SUMMARY_TD_VENDOR}>
+                              <VendorEditCell productName={a.product_name} vendor={a.vendor} vendorOptions={vendorOptions} onSaved={handleVendorSaved} />
+                            </td>
                             <td style={{ ...SUMMARY_TD, textAlign: 'right' }}>
                               {a.current_stock < 0 ? (
                                 <span style={{
@@ -1098,6 +1127,7 @@ function ReorderAlertBanner({ onUrgentCountChange } = {}) {
 // 기존 알림 화면(ReorderAlertBanner)은 그대로 두고, 여기서 서브탭만 얹는다.
 const SUB_TABS = [
   { key: 'alerts', label: '🔔 재발주 알림' },
+  { key: 'lowstock', label: '📦 재고 10박스 이하' },
   { key: 'exclusions', label: '🚫 제외목록' },
 ];
 
@@ -1145,6 +1175,7 @@ export default function ReorderTabPage({ onUrgentCountChange } = {}) {
       <div hidden={subTab !== 'alerts'}>
         <ReorderAlertBanner onUrgentCountChange={onUrgentCountChange} />
       </div>
+      {subTab === 'lowstock' && <LowStockAllList />}
       {subTab === 'exclusions' && <ReorderExclusionList />}
     </div>
   );
