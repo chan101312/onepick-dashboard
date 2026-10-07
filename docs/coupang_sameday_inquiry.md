@@ -125,17 +125,18 @@
 
 ## 같은 날 추가로 확인한 사례 (A와 같은 모양, 모두 미반영)
 
-세 요청 모두 바디에 `"outboundShippingTimeDay": 1`을 함께 넣었고, 재조회 값은 셋 다 1이었습니다(18:34·18:56은 2→1로 바뀜, 18:48은 이미 1).
+세 요청 모두 바디에 `"outboundShippingTimeDay": 1`을 함께 넣었고, 재조회 값은 셋 다 1이었습니다(18:34:42·18:56:24는 2→1로 바뀜, 18:48:30은 이미 1).
 
 | 시각 | sellerProductId | 판매 상태·재고 | 보낸 sameDayShipping | 응답 | 재조회 active |
 |---|---|---|---|---|---|
-| 18:34 | 16311714592 (옵션 2개) | 판매중지, 10/0 | `{"active":true,"cutOffTimeHour":15,"cutOffTimeMinute":0}` (Zone 없음) | HTTP 200, code 오류 아님 (응답 본문 기록 없음) | false (두 옵션 모두) |
-| 18:48 | 16311714592 | 판매중지, 10/0 | `{"active":true,"cutOffTimeHour":15,"cutOffTimeMinute":0,"cutOffTimeZone":"KR"}` | `{"code":"SUCCESS","message":"","data":16311714592}` | false |
-| 18:56 | 15220801202 | 판매 중, 1 | `{"active":true,"cutOffTimeHour":10,"cutOffTimeMinute":0,"cutOffTimeZone":"KR"}` | `{"code":"SUCCESS","message":"","data":15220801202}` | false |
+| 18:34:42 | 16311714592 (옵션 2개) | 판매중지, 10/0 | `{"active":true,"cutOffTimeHour":15,"cutOffTimeMinute":0}` (Zone 없음) | HTTP 200, code 오류 아님 (응답 본문 기록 없음) | false (두 옵션 모두) |
+| 18:48:30 | 16311714592 | 판매중지, 10/0 | `{"active":true,"cutOffTimeHour":15,"cutOffTimeMinute":0,"cutOffTimeZone":"KR"}` | `{"code":"SUCCESS","message":"","data":16311714592}` | false |
+| 18:56:24 | 15220801202 | 판매 중, 1 | `{"active":true,"cutOffTimeHour":10,"cutOffTimeMinute":0,"cutOffTimeZone":"KR"}` | `{"code":"SUCCESS","message":"","data":15220801202}` | false |
 
 ## 참고: 2일로 바꿀 때 당일출고가 꺼짐
 
-18:34에 당일출고가 켜져 있던 상품(16311714592, active=true·15시, 판매중지)에 아래 요청을 보냈습니다.
+18:34:28에 당일출고가 켜져 있던 상품(16311714592, active=true·15시, 판매중지)에 아래 요청을 보냈습니다.
+(14초 뒤 18:34:42에 보낸 당일 켜기 요청이 위 표의 첫 줄입니다.)
 
 ```json
 {"sellerProductId": 16311714592, "outboundShippingTimeDay": 2, "sameDayShipping": {"active": false, "cutOffTimeHour": 15, "cutOffTimeMinute": 0}}
@@ -145,3 +146,21 @@
 `{"outboundShippingTimeDay": 2, "sameDayShipping": {"active": false, "cutOffTimeHour": 0, "cutOffTimeMinute": 0, "cutOffTimeZone": ""}}`였습니다.
 즉 2일로 바꾸면 당일출고가 꺼지고 마감 시각이 0시로 지워집니다. 요청에 `outboundShippingTimeDay: 2`가 같이 들어 있어서,
 `active: false`만 따로 보냈을 때의 동작은 시험하지 않았습니다.
+
+## 전체 요청 시각표 (2026-10-07 KST, partial API 쓰기 요청 전부)
+
+시각은 서버 백업/작업 기록 기준입니다. 날치알 시험(⑥~⑨)은 스크립트가 시각을 남기지 않아 정확한 초 단위 기록이 없습니다.
+"응답 본문 기록 없음"은 그 시점 코드가 성공 여부(code가 오류가 아님)만 남겼다는 뜻입니다.
+
+| # | 시각 | 상품 (sellerProductId) | 보낸 outboundShippingTimeDay | 보낸 sameDayShipping | 응답 | 재조회 (items) |
+|---|---|---|---|---|---|---|
+| ① | 18:34:28 | 가오리 날개 (16311714592) | 2 | `{"active":false,"cutOffTimeHour":15,"cutOffTimeMinute":0}` | HTTP 200, code 오류 아님 (본문 기록 없음) | 2 / active false / 0시 (두 옵션) |
+| ② | 18:34:42 | 가오리 날개 (16311714592) | 1 | `{"active":true,"cutOffTimeHour":15,"cutOffTimeMinute":0}` | HTTP 200, code 오류 아님 (본문 기록 없음) | 1 / active false / 0시 |
+| ③ | 18:48:30 | 가오리 날개 (16311714592) | 1 | `{"active":true,"cutOffTimeHour":15,"cutOffTimeMinute":0,"cutOffTimeZone":"KR"}` | `{"code":"SUCCESS","message":"","data":16311714592}` | 1 / active false / 0시 |
+| ④ | 18:56:24 | 사각유부 (15220801202) | 1 | `{"active":true,"cutOffTimeHour":10,"cutOffTimeMinute":0,"cutOffTimeZone":"KR"}` | `{"code":"SUCCESS","message":"","data":15220801202}` | 1 / active false / 0시 |
+| ⑤ | 18:56:29 | 사각유부 (15220801202) | 2 | `{"active":false,"cutOffTimeHour":10,"cutOffTimeMinute":0}` | HTTP 200, code 오류 아님 (본문 기록 없음) | 2 / active false / 0시 |
+| ⑥ | 19시경 | 날치알 골드 (14946556130) | 1 | `{"active":true,"cutOffTimeHour":15,"cutOffTimeMinute":0,"cutOffTimeZone":"KR"}` (A) | `{"code":"SUCCESS","message":"","data":14946556130}` | 1 / active false / 0시 |
+| ⑦ | 19시경 | 날치알 골드 (14946556130) | 객체로 보냄 (B1) | `outboundShippingTimeDay` 객체 안 | HTTP 400 Integer 역직렬화 오류 | 1 / active false (변화 없음) |
+| ⑧ | 19시경 | 날치알 골드 (14946556130) | 1 | `"outboundShippingTimeDay.sameDayShipping"` 키로 보냄 (B2) | `{"code":"SUCCESS","message":"","data":14946556130}` | 1 / active false / 0시 |
+| ⑨ | 19시경 | 날치알 골드 (14946556130) | 2 | `{"active":false,"cutOffTimeHour":10,"cutOffTimeMinute":0}` (원복) | `{"code":"SUCCESS","message":"","data":14946556130}` | 2 / active false / 0시 |
+
