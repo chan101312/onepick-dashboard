@@ -24,6 +24,9 @@ from apis import coupang_api
 
 router = APIRouter()
 
+SAMEDAY_UNSUPPORTED = ("당일 출고는 Wing에서 직접 켜야 합니다 — 쿠팡 승인불필요 수정 API는 당일출고 켜기 요청에 "
+                       "SUCCESS로 응답하지만 실제로 반영하지 않습니다(2026-10-07 실측). 'Wing 당일 출고 복원 목록'을 사용하세요.")
+
 LIST_FILE = "frozen_shipping_list.json"          # {"excluded": {id: name}, "added": {id: name}}
 STATE_FILE = "frozen_shipping_state.json"        # {"sameday_cutoff": {id: {"hour", "minute"}}} — 원래 당일 마감시각 기억
 BACKUP_DIR = "frozen_shipping_backups"
@@ -343,17 +346,13 @@ def unexclude_product(seller_product_id: str):
 
 # ---------- 반영 / 복원 ----------
 def _target_spec(target, days, default_cutoff, pid, before):
-    """목표 상태(days, same_day)를 만든다. 실패 시 (None, 사유)."""
-    if target == "hold":
-        prev = (before or {}).get("same_day") or {}
-        # 마감시각 값은 건드리지 않고 active만 끈다 — 되돌릴 때 원래 시각을 그대로 쓰기 위함
-        return {"days": days, "same_day": {"active": False, "hour": prev.get("hour") or 10, "minute": prev.get("minute") or 0}}, None
-    cut = _load_json(STATE_FILE, {}).get("sameday_cutoff", {}).get(str(pid))
-    if not cut and default_cutoff is not None:
-        cut = {"hour": default_cutoff, "minute": 0}
-    if not cut:
-        return None, "원래 당일 마감시각 기록이 없습니다 — '기본 마감시각'을 입력하고 다시 반영하세요."
-    return {"days": 1, "same_day": {"active": True, "hour": cut["hour"], "minute": 0}}, None
+    """목표 상태(days, same_day)를 만든다. 실패 시 (None, 사유).
+    당일 출고 켜기(target=sameday)는 쿠팡 partial API가 SUCCESS 응답 후 무시해서 지원하지 않는다(apply에서 막음)."""
+    if target != "hold":
+        return None, SAMEDAY_UNSUPPORTED
+    prev = (before or {}).get("same_day") or {}
+    # 마감시각 값은 건드리지 않고 active만 끈다(쿠팡이 0시로 지우긴 함) — 원래 시각은 백업에 남는다
+    return {"days": days, "same_day": {"active": False, "hour": prev.get("hour") or 10, "minute": prev.get("minute") or 0}}, None
 
 
 def _matches(snap, spec):
@@ -449,8 +448,10 @@ class ApplyIn(BaseModel):
 
 @router.post("/api/frozen-shipping/apply")
 def apply_shipping(payload: ApplyIn):
-    if payload.target not in ("hold", "sameday"):
-        return {"status": "error", "message": "target은 hold 또는 sameday여야 합니다."}
+    if payload.target == "sameday":
+        return {"status": "error", "message": SAMEDAY_UNSUPPORTED}
+    if payload.target != "hold":
+        return {"status": "error", "message": "target은 hold여야 합니다."}
     if payload.target == "hold" and not (2 <= payload.days <= 20):
         return {"status": "error", "message": "출고 소요일은 2~20일 사이로 입력하세요."}
     if payload.default_cutoff_hour is not None and not (10 <= payload.default_cutoff_hour <= 23):
@@ -480,17 +481,61 @@ def restore_backup(payload: RestoreIn):
     if not backup:
         return {"status": "error", "message": "백업 파일을 찾을 수 없습니다."}
     wanted = set(payload.seller_product_ids or [])
-    items = []
+    items, wing_needed = [], []
     for e in backup["entries"]:
         if wanted and e["seller_product_id"] not in wanted:
             continue
         if e["days"] is None:
             continue
+        if (e.get("same_day") or {}).get("active"):
+            # API로 당일출고를 켤 수 없으므로 복원 대상에서 빼고 Wing 복원 목록으로 안내한다
+            wing_needed.append(f"{e['name']} ({e['same_day'].get('hour')}시 마감)")
+            continue
         spec = {"days": e["days"], "same_day": e["same_day"] or {"active": False, "hour": 10, "minute": 0}}
         items.append({"pid": e["seller_product_id"], "name": e["name"], "spec_fn": (lambda before, spec=spec: (spec, None))})
     if not items:
-        return {"status": "error", "message": "복원할 항목이 없습니다."}
-    return _start_job("restore", f"백업 {backup['id']} 복원", items)
+        msg = "API로 복원할 수 있는 항목이 없습니다."
+        if wing_needed:
+            msg += f" 당일 출고였던 {len(wing_needed)}개는 Wing에서 직접 켜야 합니다: " + ", ".join(wing_needed)
+        return {"status": "error", "message": msg}
+    result = _start_job("restore", f"백업 {backup['id']} 복원", items)
+    result["wing_needed"] = wing_needed
+    return result
+
+
+def _original_cutoffs():
+    """상품별 '원래 당일 마감시각'. 2일로 바꾸기 직전 백업(최신 우선)을 먼저 쓰고,
+    백업이 없으면 탭이 당일출고 켜진 상태를 조회하면서 기억해 둔 값(frozen_shipping_state.json)을 쓴다."""
+    out = {}
+    if os.path.isdir(BACKUP_DIR):
+        for f in sorted(os.listdir(BACKUP_DIR), reverse=True):
+            b = _load_json(os.path.join(BACKUP_DIR, f), None) if f.endswith(".json") else None
+            for e in (b or {}).get("entries") or []:
+                sd = e.get("same_day") or {}
+                if sd.get("active") and e["seller_product_id"] not in out:
+                    out[e["seller_product_id"]] = {"hour": sd.get("hour"), "source": "backup", "at": b.get("created_at")}
+    for pid, cut in _load_json(STATE_FILE, {}).get("sameday_cutoff", {}).items():
+        out.setdefault(pid, {"hour": cut.get("hour"), "source": "observed", "at": None})
+    return out
+
+
+@router.get("/api/frozen-shipping/wing-restore-list")
+def wing_restore_list():
+    """Wing에서 당일 출고를 직접 켜야 할 상품 목록 — 지금 당일 출고가 아닌 냉동 상품 + 원래 마감시각.
+    (쿠팡 partial API는 당일출고 켜기를 SUCCESS로 응답하고 무시한다 — 2026-10-07 실측, docs/coupang_sameday_inquiry.md)"""
+    cache = _load_cache()
+    lst = _load_list()
+    cutoffs = _original_cutoffs()
+    rows = []
+    for r in cache["rows"]:
+        pid = r["seller_product_id"]
+        if pid in lst["excluded"] or (pid not in lst["added"] and "냉동" not in r.get("name", "")):
+            continue
+        if r.get("mode") == "sameday":
+            continue
+        rows.append({"seller_product_id": pid, "name": r.get("name", ""), "mode": r.get("mode"), "days": r.get("days"),
+                     "sale": r.get("sale"), "original_cutoff": cutoffs.get(pid)})
+    return {"status": "success", "data": rows, "checked_at": cache["checked_at"]}
 
 
 @router.get("/api/frozen-shipping/jobs/{job_id}")

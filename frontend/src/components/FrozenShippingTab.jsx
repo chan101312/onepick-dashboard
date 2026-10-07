@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { API_BASE } from '../apiBase';
 import { Emoji } from './Icons';
+import WingRestoreList from './WingRestoreList';
 
 // 냉동제품 출고 소요일 (쿠팡 전용).
 // 쿠팡 상품명에 "냉동"이 들어간 상품(+수동 추가 − 수동 제외)의 출고 소요일을
@@ -41,16 +42,11 @@ function modeLabel(p) {
   return p.uniform === false ? `${s} ⚠️ 옵션별 상이` : s;
 }
 
-// 목표 상태와 비교해서 미리보기 행을 만든다. 실제 반영 직전에 서버가 다시 조회해서 한 번 더 비교한다.
-function previewOf(p, target, days, defaultCutoff) {
-  if (target === 'hold') {
-    const same = p.uniform !== false && p.days === days && !p.same_day?.active;
-    return { after: `${days}일 (출고 중단)`, needed: !same, blocked: '' };
-  }
-  const hour = p.remembered_cutoff?.hour ?? (defaultCutoff !== '' ? Number(defaultCutoff) : null);
-  if (hour == null) return { after: '마감시각 필요', needed: true, blocked: '원래 마감시각 기록 없음 — 기본 마감시각 입력 필요' };
-  const same = p.uniform !== false && p.mode === 'sameday' && p.same_day?.hour === hour;
-  return { after: `당일 출고 (${hour}시 마감)`, needed: !same, blocked: '' };
+// 목표 상태(N일, 당일 꺼짐)와 비교해서 미리보기 행을 만든다. 실제 반영 직전에 서버가 다시 조회해서 한 번 더 비교한다.
+// 당일 출고로 되돌리기는 쿠팡 API가 지원하지 않아(SUCCESS 응답 후 무시) Wing 복원 목록으로 대신한다.
+function previewOf(p, days) {
+  const same = p.uniform !== false && p.days === days && !p.same_day?.active;
+  return { after: `${days}일 (출고 중단)`, needed: !same, blocked: '' };
 }
 
 export default function FrozenShippingTab() {
@@ -63,9 +59,7 @@ export default function FrozenShippingTab() {
   const [refreshState, setRefreshState] = useState({});
   const [elapsed, setElapsed] = useState(null);
 
-  const [target, setTarget] = useState('hold');
   const [days, setDays] = useState(2);
-  const [defaultCutoff, setDefaultCutoff] = useState('');
   // "변경 필요" 항목은 기본 체크 — 사람이 체크를 해제한 것만 기억한다
   // 체크 기본값은 "변경 필요 + 판매 중(품절 포함)" — 사람이 바꾼 체크만 기억한다(true/false)
   const [checkOverride, setCheckOverride] = useState({});
@@ -128,7 +122,7 @@ export default function FrozenShippingTab() {
   const visibleRows = includeStopped ? rows : rows.filter((p) => saleStatusOf(p) !== 'stopped');
   const hiddenStoppedCount = rows.length - visibleRows.length;
   const previews = visibleRows.map((p) => {
-    const pv = previewOf(p, target, daysNum, defaultCutoff);
+    const pv = previewOf(p, daysNum);
     const id = p.seller_product_id;
     const selectable = pv.needed && !pv.blocked;
     const isChecked = selectable && (checkOverride[id] ?? isSelling(p));
@@ -169,6 +163,9 @@ export default function FrozenShippingTab() {
         window.alert(describeError('시작 실패', status, result, text));
         return;
       }
+      if (result.wing_needed?.length) {
+        window.alert(`당일 출고였던 ${result.wing_needed.length}개는 API로 켤 수 없어 복원에서 뺐습니다. Wing에서 직접 켜주세요:\n${result.wing_needed.join('\n')}`);
+      }
       setJob({ id: result.job_id, done: false, results: [], total: body.seller_product_ids?.length || 0 });
       pollJob(result.job_id);
     } catch (e) {
@@ -179,10 +176,9 @@ export default function FrozenShippingTab() {
 
   const handleApply = () => {
     if (!selectedIds.length) return;
-    const label = target === 'hold' ? `${daysNum}일(출고 중단)` : '당일 출고';
+    const label = `${daysNum}일(출고 중단)`;
     startJob('/api/frozen-shipping/apply', {
-      target, days: daysNum, seller_product_ids: selectedIds,
-      default_cutoff_hour: defaultCutoff === '' ? null : Number(defaultCutoff),
+      target: 'hold', days: daysNum, seller_product_ids: selectedIds,
     }, `쿠팡 상품 ${selectedIds.length}개의 출고 소요일을 "${label}"로 반영합니다. 계속할까요?`);
   };
 
@@ -252,16 +248,12 @@ export default function FrozenShippingTab() {
       )}
 
       <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '12px', flexWrap: 'wrap', fontSize: '13px' }}>
-        <label><input type="radio" checked={target === 'hold'} onChange={() => { setTarget('hold'); setCheckOverride({}); }} /> 출고 중단 (</label>
-        <input type="number" min={2} max={20} value={days} onChange={(e) => setDays(e.target.value)} style={{ ...input, width: '56px' }} disabled={target !== 'hold'} />
+        <span>출고 중단 (</span>
+        <input type="number" min={2} max={20} value={days} onChange={(e) => setDays(e.target.value)} style={{ ...input, width: '56px' }} />
         <span>일)로 바꾸기</span>
-        <label style={{ marginLeft: '8px' }}><input type="radio" checked={target === 'sameday'} onChange={() => { setTarget('sameday'); setCheckOverride({}); }} /> 당일 출고로 되돌리기</label>
-        {target === 'sameday' && (
-          <span style={{ color: 'var(--text-3)' }}>
-            기록 없는 상품의 기본 마감시각
-            <input type="number" min={10} max={23} value={defaultCutoff} placeholder="예: 15" onChange={(e) => setDefaultCutoff(e.target.value)} style={{ ...input, width: '64px', margin: '0 4px' }} />시
-          </span>
-        )}
+        <label style={{ marginLeft: '8px', color: 'var(--text-3)' }} title="쿠팡 API가 당일출고 켜기를 반영하지 않습니다(2026-10-07 실측)">
+          <input type="radio" disabled /> 당일 출고로 되돌리기 — Wing에서 직접 켜야 합니다 (아래 복원 목록 사용)
+        </label>
         <label style={{ marginLeft: 'auto', color: 'var(--text-3)' }}>
           <input type="checkbox" checked={includeStopped} onChange={(e) => setIncludeStopped(e.target.checked)} /> 판매 중지 상품 포함 보기
           {!includeStopped && hiddenStoppedCount > 0 && ` (${hiddenStoppedCount}개 숨김)`}
@@ -333,6 +325,8 @@ export default function FrozenShippingTab() {
           <Emoji>⚠️</Emoji> 상세 조회 실패 {failed.length}개: {failed.map((f) => `${f.name}${f.error ? ` (${f.error})` : ''}`).join(', ')}
         </p>
       )}
+
+      <WingRestoreList refreshKey={`${checkedAt}|${job?.done ? job.id : ''}`} includeStopped={includeStopped} />
 
       {job && (
         <div style={{ ...box, padding: '12px 14px' }}>
