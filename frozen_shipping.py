@@ -365,7 +365,7 @@ def _run_job(job, items):
             if _matches(after, spec):
                 res["ok"], res["message"] = True, "반영 확인"
             else:
-                res["message"] = "API는 성공했지만 재조회 값이 목표와 다릅니다 — 쿠팡 반영 지연 또는 옵션별 값 차이 확인 필요"
+                res["message"] = f"API는 성공했지만 재조회 값이 목표와 다릅니다 — {msg}"
     except Exception as e:
         job["error"] = f"{type(e).__name__}: {e}"
     finally:

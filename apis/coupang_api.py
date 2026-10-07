@@ -367,6 +367,10 @@ def update_coupang_shipping_partial(seller_product_id, days, same_day):
             "cutOffTimeMinute": 0 if same_day.get("active") else int(same_day.get("minute") or 0),
         },
     }
+    if same_day.get("active"):
+        # 2026-10-07 실측: cutOffTimeZone 없이 active=true를 보내면 HTTP 200인데도 outboundShippingTimeDay만
+        # 바뀌고 sameDayShipping은 active=false 그대로 남았다. 문서상 active=true일 때 기본값이 "KR"이라 명시해서 보낸다.
+        body["sameDayShipping"]["cutOffTimeZone"] = "KR"
     uri = f"/v2/providers/seller_api/apis/api/v1/marketplace/seller-products/{seller_product_id}/partial"
     url = f"https://api-gateway.coupang.com{uri}"
     auth_header = generate_coupang_signature("PUT", uri)
@@ -380,5 +384,7 @@ def update_coupang_shipping_partial(seller_product_id, days, same_day):
             code = None
         if code and str(code).upper() not in ("SUCCESS", "200"):
             return False, f"쿠팡 응답 code={code} — {res.text[:300]}"
-        return True, "성공"
+        # 200이어도 일부 필드가 무시될 수 있어(위 실측) 응답 본문을 남긴다 — 재조회 불일치 시 원인 확인용
+        print(f"[쿠팡 출고소요일] partial 수정 sellerProductId={seller_product_id} body={json.dumps(body, ensure_ascii=False)} → {res.text[:300]}")
+        return True, f"성공 — 쿠팡 응답: {res.text[:200]}"
     return False, f"쿠팡 거부: HTTP {res.status_code} — {res.text[:300]}"
