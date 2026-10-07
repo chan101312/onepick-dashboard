@@ -37,6 +37,9 @@ def get_cfg(key):
     except:
         return None
 
+# 마지막 상품 조회 실패 원인 — 호출부가 "조회 실패"에 상태 코드/쿠팡 메시지를 같이 보여줄 수 있게 남겨 둔다
+LAST_ERROR = {}
+
 VENDOR_ID = get_cfg("COUPANG_VENDOR_ID")
 ACCESS_KEY = get_cfg("COUPANG_ACCESS_KEY")
 SECRET_KEY = get_cfg("COUPANG_SECRET_KEY")
@@ -201,6 +204,8 @@ def get_coupang_products():
         res = _request("GET", url, headers=headers)
         if res.status_code != 200:
             print(f"[쿠팡 재고조회] 상품 목록 조회 실패 (page={page}): HTTP {res.status_code} — {res.text[:300]}")
+            LAST_ERROR.clear()
+            LAST_ERROR.update({"where": f"상품 목록 조회(page={page})", "status": res.status_code, "message": res.text[:300]})
             break
 
         body = res.json() or {}
@@ -234,6 +239,8 @@ def get_coupang_product_detail(seller_product_id):
     res = _request("GET", url, headers=headers)
     if res.status_code != 200:
         print(f"[쿠팡 재고조회] 상품 상세 조회 실패 (sellerProductId={seller_product_id}): HTTP {res.status_code} — {res.text[:300]}")
+        LAST_ERROR.clear()
+        LAST_ERROR.update({"where": f"상품 상세 조회({seller_product_id})", "status": res.status_code, "message": res.text[:300]})
         return None
     return (res.json() or {}).get('data')
 

@@ -113,34 +113,127 @@ def _snapshot(pid, name):
     }
 
 
+def _coupang_error(prefix):
+    e = coupang_api.LAST_ERROR
+    if not e:
+        return prefix
+    return f"{prefix} — {e.get('where', '')}: HTTP {e.get('status')} {e.get('message', '')}"
+
+
+def _row_of(pid, name, lst, cutoffs):
+    snap = _snapshot(pid, name)
+    if not snap:
+        return None
+    snap["source"] = "added" if pid in lst["added"] else "auto"
+    snap["remembered_cutoff"] = cutoffs.get(pid) or (
+        {"hour": snap["same_day"]["hour"], "minute": snap["same_day"].get("minute") or 0}
+        if snap["mode"] == "sameday" else None)
+    return snap
+
+
+# ---------- 목록 조회 (백그라운드 + 캐시) ----------
+# 냉동 상품마다 상세 조회를 1번씩 해야 해서(상품 수 × 약 0.5초) 상품이 많으면 터널 100초 제한을 넘는다.
+# 그래서 조회는 백그라운드 스레드로 돌리고, 결과는 캐시 파일에 남겨 탭을 열면 바로 마지막 결과를 보여준다.
+# 캐시가 오래됐거나(10분) 새로고침을 누르면 백그라운드 재조회를 시작하고, 프론트는 진행 상황만 폴링한다.
+CACHE_FILE = "frozen_shipping_cache.json"
+LIST_REFRESH_TTL_SEC = 600
+_refresh = {"running": False, "done": 0, "total": 0, "error": None, "started_at": None, "finished_at": None}
+_refresh_lock = Lock()
+
+
+def _load_cache():
+    return _load_json(CACHE_FILE, {"rows": [], "failed": [], "checked_at": "", "checked_ts": 0, "total_products": 0, "elapsed_sec": None})
+
+
+def _save_cache(cache):
+    with _lock:
+        _save_json(CACHE_FILE, cache)
+
+
+def _update_cache_rows(snaps):
+    """반영/추가 후 바뀐 상품만 캐시에 덮어쓴다(전체 재조회 없이)."""
+    if not snaps:
+        return
+    cache = _load_cache()
+    by_id = {r["seller_product_id"]: r for r in cache["rows"]}
+    for snap in snaps:
+        old = by_id.get(snap["seller_product_id"], {})
+        by_id[snap["seller_product_id"]] = {**old, **snap}
+    cache["rows"] = sorted(by_id.values(), key=lambda r: r.get("name", ""))
+    _save_cache(cache)
+
+
+def _run_refresh():
+    t0 = time.time()
+    try:
+        products = _all_coupang_products(force=True)
+        if not products:
+            _refresh["error"] = _coupang_error("쿠팡 상품 목록을 가져오지 못했습니다")
+            return
+        lst = _load_list()
+        by_id = {str(p["sellerProductId"]): p["sellerProductName"] for p in products}
+        targets = {pid: name for pid, name in by_id.items() if "냉동" in name and pid not in lst["excluded"]}
+        for pid, name in lst["added"].items():
+            if pid not in lst["excluded"]:
+                targets[pid] = by_id.get(pid, name)
+        _refresh["total"] = len(targets)
+
+        cutoffs = _load_json(STATE_FILE, {}).get("sameday_cutoff", {})
+        rows, failed = [], []
+        for pid, name in sorted(targets.items(), key=lambda x: x[1]):
+            coupang_api.LAST_ERROR.clear()
+            try:
+                row = _row_of(pid, name, lst, cutoffs)
+            except Exception as e:
+                row, coupang_api.LAST_ERROR["message"] = None, f"{type(e).__name__}: {e}"
+            if row:
+                rows.append(row)
+            else:
+                e = coupang_api.LAST_ERROR
+                failed.append({"seller_product_id": pid, "name": name,
+                               "error": f"HTTP {e.get('status')} {e.get('message', '')}".strip() if e else "응답 없음"})
+            _refresh["done"] += 1
+            time.sleep(0.15)
+        _save_cache({"rows": rows, "failed": failed, "checked_at": _now_str(), "checked_ts": time.time(),
+                     "total_products": len(products), "elapsed_sec": round(time.time() - t0, 1)})
+        if not rows and failed:
+            _refresh["error"] = f"냉동 상품 {len(failed)}개 상세 조회가 모두 실패했습니다 — 예: {failed[0]['error']}"
+    except Exception as e:
+        _refresh["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        _refresh["running"] = False
+        _refresh["finished_at"] = _now_str()
+
+
+def _start_refresh():
+    with _refresh_lock:
+        if _refresh["running"]:
+            return
+        _refresh.update({"running": True, "done": 0, "total": 0, "error": None, "started_at": _now_str(), "finished_at": None})
+    Thread(target=_run_refresh, daemon=True).start()
+
+
 @router.get("/api/frozen-shipping/products")
 def get_frozen_products(refresh: bool = False):
-    products = _all_coupang_products(force=refresh)
-    if not products:
-        return {"status": "error", "message": "쿠팡 상품 목록을 가져오지 못했습니다. 서버 로그의 [쿠팡 재고조회] 라인을 확인하세요."}
+    """캐시된 마지막 조회 결과 + 백그라운드 재조회 진행 상황을 바로 돌려준다(오래 걸리는 작업은 여기서 안 함)."""
+    cache = _load_cache()
+    if refresh or not cache["checked_ts"] or time.time() - cache["checked_ts"] > LIST_REFRESH_TTL_SEC:
+        _start_refresh()
     lst = _load_list()
-    by_id = {str(p["sellerProductId"]): p["sellerProductName"] for p in products}
-    targets = {pid: name for pid, name in by_id.items() if "냉동" in name and pid not in lst["excluded"]}
-    for pid, name in lst["added"].items():
-        if pid not in lst["excluded"]:
-            targets[pid] = by_id.get(pid, name)
-
     cutoffs = _load_json(STATE_FILE, {}).get("sameday_cutoff", {})
-    rows, failed = [], []
-    for pid, name in sorted(targets.items(), key=lambda x: x[1]):
-        snap = _snapshot(pid, name)
-        time.sleep(0.15)
-        if not snap:
-            failed.append({"seller_product_id": pid, "name": name})
-            continue
-        snap["source"] = "added" if pid in lst["added"] else "auto"
-        snap["remembered_cutoff"] = cutoffs.get(pid) or (
-            {"hour": snap["same_day"]["hour"], "minute": snap["same_day"].get("minute") or 0}
-            if snap["mode"] == "sameday" else None)
-        rows.append(snap)
+    rows = []
+    for r in cache["rows"]:
+        pid = r["seller_product_id"]
+        if pid in lst["excluded"] or (pid not in lst["added"] and "냉동" not in r.get("name", "")):
+            continue  # 제외했거나, 수동 추가를 취소한 상품
+        r["source"] = "added" if pid in lst["added"] else "auto"
+        r["remembered_cutoff"] = cutoffs.get(pid) or (
+            {"hour": r["same_day"]["hour"], "minute": r["same_day"].get("minute") or 0} if r.get("mode") == "sameday" else None)
+        rows.append(r)
     excluded = [{"seller_product_id": pid, "name": name} for pid, name in lst["excluded"].items()]
-    return {"status": "success", "data": rows, "failed": failed, "excluded": excluded,
-            "total_products": len(products), "checked_at": _now_str()}
+    return {"status": "success", "data": rows, "failed": cache["failed"], "excluded": excluded,
+            "total_products": cache["total_products"], "checked_at": cache["checked_at"],
+            "elapsed_sec": cache.get("elapsed_sec"), "refresh": dict(_refresh)}
 
 
 @router.get("/api/frozen-shipping/search")
@@ -163,6 +256,11 @@ def add_product(payload: ListItemIn):
         lst["added"][payload.seller_product_id] = payload.name
         lst["excluded"].pop(payload.seller_product_id, None)
         _save_json(LIST_FILE, lst)
+    coupang_api.LAST_ERROR.clear()
+    row = _row_of(payload.seller_product_id, payload.name, lst, _load_json(STATE_FILE, {}).get("sameday_cutoff", {}))
+    if not row:
+        return {"status": "error", "message": _coupang_error("목록에는 추가했지만 상품 조회에 실패했습니다")}
+    _update_cache_rows([row])
     return {"status": "success"}
 
 
@@ -191,6 +289,9 @@ def unexclude_product(seller_product_id: str):
         lst = _load_list()
         lst["excluded"].pop(seller_product_id, None)
         _save_json(LIST_FILE, lst)
+    if not any(r["seller_product_id"] == seller_product_id for r in _load_cache()["rows"]):
+        row = _row_of(seller_product_id, "", lst, _load_json(STATE_FILE, {}).get("sameday_cutoff", {}))
+        _update_cache_rows([row] if row else [])
     return {"status": "success"}
 
 
@@ -236,10 +337,11 @@ def _run_job(job, items):
         for it in items:
             res = {"seller_product_id": it["pid"], "name": it["name"], "ok": False, "message": "", "before": None, "after": None}
             job["results"].append(res)
+            coupang_api.LAST_ERROR.clear()
             before = _snapshot(it["pid"], it["name"])
             time.sleep(CALL_INTERVAL_SEC)
             if not before:
-                res["message"] = "반영 전 조회 실패"
+                res["message"] = _coupang_error("반영 전 조회 실패")
                 continue
             res["before"] = before
             spec, err = it["spec_fn"](before)
@@ -272,6 +374,7 @@ def _run_job(job, items):
             _save_backup(backup)
         else:
             job["backup_id"] = None
+        _update_cache_rows([r["after"] for r in job["results"] if r.get("after")])
         job["done"] = True
         job["finished_at"] = _now_str()
         _apply_lock.release()

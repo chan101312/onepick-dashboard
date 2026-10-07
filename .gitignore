@@ -36,3 +36,4 @@ Thumbs.db
 frozen_shipping_list.json
 frozen_shipping_state.json
 frozen_shipping_backups/
+frozen_shipping_cache.json

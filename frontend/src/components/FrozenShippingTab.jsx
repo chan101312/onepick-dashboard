@@ -9,6 +9,21 @@ import { Emoji } from './Icons';
 const HEADERS = { 'ngrok-skip-browser-warning': '69420' };
 const JSON_HEADERS = { ...HEADERS, 'Content-Type': 'application/json' };
 
+// 응답이 JSON이 아니어도(404 HTML 등) 상태 코드와 본문을 잃지 않게 받는다
+async function fetchJson(url, options) {
+  const res = await fetch(url, { headers: HEADERS, ...options });
+  const text = await res.text();
+  let result = null;
+  try { result = JSON.parse(text); } catch { /* JSON 아님 — text로 표시 */ }
+  return { ok: res.ok, status: res.status, result, text };
+}
+
+function describeError(prefix, status, result, text) {
+  const body = result?.message || result?.detail || (text || '').slice(0, 200);
+  const hint = status === 404 ? ' (서버에 이 기능이 아직 배포되지 않았을 수 있습니다)' : '';
+  return `${prefix} — HTTP ${status}${body ? `: ${typeof body === 'string' ? body : JSON.stringify(body)}` : ''}${hint}`;
+}
+
 function modeLabel(p) {
   if (!p) return '-';
   let s;
@@ -38,6 +53,8 @@ export default function FrozenShippingTab() {
   const [checkedAt, setCheckedAt] = useState('');
   const [isLoading, setIsLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
+  const [refreshState, setRefreshState] = useState({});
+  const [elapsed, setElapsed] = useState(null);
 
   const [target, setTarget] = useState('hold');
   const [days, setDays] = useState(2);
@@ -53,25 +70,34 @@ export default function FrozenShippingTab() {
   const [searchHits, setSearchHits] = useState([]);
   const [excludedOpen, setExcludedOpen] = useState(false);
 
-  const fetchProducts = useCallback(async (refresh = false) => {
-    setIsLoading(true);
+  // 목록 조회는 서버가 백그라운드로 돌린다 — 여기서는 캐시된 결과 + 진행 상황만 받고, 진행 중이면 계속 폴링한다.
+  const listPollRef = useRef(null);
+  const fetchProducts = useCallback(async function load(refresh = false) {
+    clearTimeout(listPollRef.current);
     try {
-      const res = await fetch(`${API_BASE}/api/frozen-shipping/products${refresh ? '?refresh=true' : ''}`, { headers: HEADERS });
-      const result = await res.json();
-      if (result.status !== 'success') {
-        setErrorMsg(result.message || '조회 실패');
-      } else {
-        setErrorMsg('');
-        setRows(result.data || []);
-        setFailed(result.failed || []);
-        setExcluded(result.excluded || []);
-        setCheckedAt(result.checked_at || '');
+      const { ok, status, result, text } = await fetchJson(`${API_BASE}/api/frozen-shipping/products${refresh ? '?refresh=true' : ''}`);
+      if (!ok || result?.status !== 'success') {
+        setErrorMsg(describeError('조회 실패', status, result, text));
+        setIsLoading(false);
+        return;
       }
+      setRows(result.data || []);
+      setFailed(result.failed || []);
+      setExcluded(result.excluded || []);
+      setCheckedAt(result.checked_at || '');
+      setElapsed(result.elapsed_sec);
+      const r = result.refresh || {};
+      setRefreshState(r);
+      setErrorMsg(r.error ? `조회 실패 — ${r.error}` : '');
+      if (r.running) {
+        listPollRef.current = setTimeout(() => load(false), 2000);
+      }
+      setIsLoading(false);
     } catch (e) {
       console.error('냉동 상품 조회 실패', e);
-      setErrorMsg('냉동 상품을 불러오지 못했습니다. 서버 연결을 확인해주세요.');
+      setErrorMsg(`조회 실패 — 서버에 연결하지 못했습니다(${e.message}). 터널 주소와 서버 상태를 확인해주세요.`);
+      setIsLoading(false);
     }
-    setIsLoading(false);
   }, []);
 
   const fetchBackups = useCallback(async () => {
@@ -86,7 +112,7 @@ export default function FrozenShippingTab() {
 
   useEffect(() => {
     (async () => { await Promise.all([fetchProducts(), fetchBackups()]); })();
-    return () => clearInterval(pollRef.current);
+    return () => { clearInterval(pollRef.current); clearTimeout(listPollRef.current); };
   }, [fetchProducts, fetchBackups]);
 
   const daysNum = Number(days);
@@ -121,17 +147,16 @@ export default function FrozenShippingTab() {
   const startJob = async (url, body, confirmMsg) => {
     if (!window.confirm(confirmMsg)) return;
     try {
-      const res = await fetch(`${API_BASE}${url}`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) });
-      const result = await res.json();
-      if (result.status !== 'success') {
-        window.alert(result.message || '시작 실패');
+      const { ok, status, result, text } = await fetchJson(`${API_BASE}${url}`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) });
+      if (!ok || result?.status !== 'success') {
+        window.alert(describeError('시작 실패', status, result, text));
         return;
       }
       setJob({ id: result.job_id, done: false, results: [], total: body.seller_product_ids?.length || 0 });
       pollJob(result.job_id);
     } catch (e) {
       console.error(e);
-      window.alert('서버 연결 실패');
+      window.alert(`서버 연결 실패 (${e.message})`);
     }
   };
 
@@ -149,22 +174,29 @@ export default function FrozenShippingTab() {
       `백업(${b.created_at}, ${b.entry_count}개)의 반영 전 값으로 되돌립니다. 계속할까요?`);
   };
 
-  const postList = async (path, p) => {
-    await fetch(`${API_BASE}/api/frozen-shipping/${path}`, {
-      method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ seller_product_id: p.seller_product_id, name: p.name }),
-    });
+  const listRequest = async (url, options) => {
+    try {
+      const { ok, status, result, text } = await fetchJson(url, options);
+      if (!ok || result?.status !== 'success') window.alert(describeError('저장 실패', status, result, text));
+    } catch (e) {
+      window.alert(`서버 연결 실패 (${e.message})`);
+    }
     fetchProducts();
   };
-  const deleteList = async (path, id) => {
-    await fetch(`${API_BASE}/api/frozen-shipping/${path}/${id}`, { method: 'DELETE', headers: HEADERS });
-    fetchProducts();
-  };
+  const postList = (path, p) => listRequest(`${API_BASE}/api/frozen-shipping/${path}`, {
+    method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ seller_product_id: p.seller_product_id, name: p.name }),
+  });
+  const deleteList = (path, id) => listRequest(`${API_BASE}/api/frozen-shipping/${path}/${id}`, { method: 'DELETE' });
 
   const handleSearch = async () => {
     if (!searchQ.trim()) return;
-    const res = await fetch(`${API_BASE}/api/frozen-shipping/search?q=${encodeURIComponent(searchQ.trim())}`, { headers: HEADERS });
-    const result = await res.json();
-    setSearchHits(result.data || []);
+    try {
+      const { ok, status, result, text } = await fetchJson(`${API_BASE}/api/frozen-shipping/search?q=${encodeURIComponent(searchQ.trim())}`);
+      if (!ok) window.alert(describeError('검색 실패', status, result, text));
+      setSearchHits(result?.data || []);
+    } catch (e) {
+      window.alert(`서버 연결 실패 (${e.message})`);
+    }
   };
 
   const th = { padding: '10px 12px', fontSize: '12px', fontWeight: 600, color: 'var(--text-3)', textAlign: 'left', whiteSpace: 'nowrap' };
@@ -184,10 +216,10 @@ export default function FrozenShippingTab() {
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
         <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-3)' }}>
           쿠팡 상품명에 "냉동"이 들어간 상품의 출고 소요일입니다. 반영은 승인 불필요 API로 하고, 반영 직전 값은 백업됩니다
-          {checkedAt && <> · 조회: {checkedAt}</>}.
+          {checkedAt && <> · 마지막 조회: {checkedAt}{elapsed != null && ` (${elapsed}초 소요)`}</>}.
         </p>
-        <button onClick={() => fetchProducts(true)} disabled={isLoading || running} className="tab-icon-btn" style={{ marginLeft: 'auto' }}>
-          <Emoji>🔄</Emoji> {isLoading ? '불러오는 중...' : '새로고침'}
+        <button onClick={() => fetchProducts(true)} disabled={isLoading || running || refreshState.running} className="tab-icon-btn" style={{ marginLeft: 'auto' }}>
+          <Emoji>🔄</Emoji> {refreshState.running ? `쿠팡 조회 중 ${refreshState.done}/${refreshState.total || '?'}` : '새로고침'}
         </button>
       </div>
 
@@ -258,7 +290,7 @@ export default function FrozenShippingTab() {
               )) : (
                 <tr>
                   <td colSpan="6" style={{ padding: '48px', textAlign: 'center', color: 'var(--text-3)', fontSize: '13px' }}>
-                    {isLoading ? '불러오는 중...' : '대상 냉동 상품이 없습니다.'}
+                    {isLoading || refreshState.running ? `쿠팡에서 상품을 조회하는 중... (${refreshState.done || 0}/${refreshState.total || '?'})` : '대상 냉동 상품이 없습니다.'}
                   </td>
                 </tr>
               )}
@@ -269,7 +301,7 @@ export default function FrozenShippingTab() {
 
       {failed.length > 0 && (
         <p style={{ fontSize: '12px', color: 'var(--danger)' }}>
-          <Emoji>⚠️</Emoji> 상세 조회 실패 {failed.length}개: {failed.map((f) => f.name).join(', ')}
+          <Emoji>⚠️</Emoji> 상세 조회 실패 {failed.length}개: {failed.map((f) => `${f.name}${f.error ? ` (${f.error})` : ''}`).join(', ')}
         </p>
       )}
 
