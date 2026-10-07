@@ -13,6 +13,7 @@ export const NAV_ITEMS = [
 
   { key: 'reorder_alerts', label: '재발주', icon: '🔔', group: 'stock' },
   { key: 'stock_reconcile', label: '재고 정확성', icon: '🧮', group: 'stock' },
+  { key: 'frozen_shipping', label: '냉동제품 출고 소요일', icon: '🧊', group: 'stock' },
   { key: 'deadstock_promotion', label: '재고 처분 추천', icon: '🏷️', group: 'stock' },
   { key: 'surge_channel_expansion', label: '채널 확장 추천', icon: '🚀', group: 'stock' },
 

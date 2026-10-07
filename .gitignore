@@ -33,3 +33,6 @@ fee_analysis_mapping.json
 .DS_Store
 Thumbs.db
 .vercel
+frozen_shipping_list.json
+frozen_shipping_state.json
+frozen_shipping_backups/

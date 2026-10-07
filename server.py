@@ -41,6 +41,8 @@ from bgremove import router as bgremove_router
 from fee_analysis import router as fee_analysis_router
 # 💡 단골손님 리스트 라우터 (채널 주문 수취인명 기준 구매횟수 집계) — customer_loyalty.py 분리 모듈
 from customer_loyalty import router as customer_loyalty_router
+# 💡 냉동제품 출고 소요일 라우터 (쿠팡 출고 소요일 2일 ↔ 당일 수동 전환) — frozen_shipping.py 분리 모듈
+from frozen_shipping import router as frozen_shipping_router
 
 app = FastAPI()
 app.include_router(reorder_router)
@@ -50,6 +52,7 @@ app.include_router(checklist_router)
 app.include_router(bgremove_router)
 app.include_router(fee_analysis_router)
 app.include_router(customer_loyalty_router)
+app.include_router(frozen_shipping_router)
 
 
 # React와 통신 허가

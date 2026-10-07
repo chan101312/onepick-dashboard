@@ -1,6 +1,7 @@
 import time
 import hmac
 import hashlib
+import json
 import requests
 from datetime import datetime, timedelta, timezone
 
@@ -302,3 +303,75 @@ def get_coupang_stock_by_product_name():
         stock_by_name[name] = stock_by_name.get(name, 0) + total_qty
 
     return stock_by_name
+
+
+# ==========================================
+# 🧊 출고 소요일(outboundShippingTimeDay) / 당일출고(sameDayShipping) — 냉동제품 출고 소요일 탭용
+# 공식 문서 기준 (2026-10-07 조사, 실측 전):
+#   - 조회 응답 문서에는 items[] 안에 outboundShippingTimeDay, sameDayShipping{active, cutOffTimeHour,
+#     cutOffTimeMinute}가 있다고 되어 있다(옵션 단위).
+#   - "상품 수정 (승인불필요)" PUT .../seller-products/{id}/partial 에는 상품 단위 파라미터로 있다.
+#   - 당일출고와 D+1 출고는 둘 다 outboundShippingTimeDay=1 이고, sameDayShipping.active로 구분한다.
+#     (cutOffTimeHour 10~23, active=true면 cutOffTimeMinute=0)
+# 문서끼리 위치가 엇갈려서 읽을 때는 items/루트 둘 다 보고, 쓴 뒤에는 반드시 재조회로 검증한다.
+# ==========================================
+def extract_shipping_state(detail):
+    """상품 상세 응답에서 출고 소요일/당일출고 설정을 뽑는다.
+    반환: {"days", "same_day": {active, hour, minute} | None, "uniform": 옵션끼리 값이 같은지, "items": [...]}"""
+    def _same_day(src):
+        sd = src.get("sameDayShipping")
+        if not isinstance(sd, dict):
+            # 문서 일부에는 outboundShippingTimeDay 아래에 중첩된 것처럼 적혀 있어 그 형태도 받아준다
+            otd = src.get("outboundShippingTimeDay")
+            sd = otd.get("sameDayShipping") if isinstance(otd, dict) else None
+        if not isinstance(sd, dict):
+            return None
+        return {"active": bool(sd.get("active")), "hour": sd.get("cutOffTimeHour"), "minute": sd.get("cutOffTimeMinute")}
+
+    def _days(src):
+        v = src.get("outboundShippingTimeDay")
+        return v if isinstance(v, (int, float)) else None
+
+    detail = detail or {}
+    per_item = []
+    for it in detail.get("items") or []:
+        if "outboundShippingTimeDay" in it or "sameDayShipping" in it:
+            per_item.append({"vendorItemId": it.get("vendorItemId"), "itemName": it.get("itemName"),
+                             "days": _days(it), "same_day": _same_day(it)})
+    if per_item:
+        sigs = {json.dumps([p["days"], p["same_day"]], sort_keys=True) for p in per_item}
+        return {"days": per_item[0]["days"], "same_day": per_item[0]["same_day"],
+                "uniform": len(sigs) == 1, "items": per_item, "location": "items"}
+    return {"days": _days(detail), "same_day": _same_day(detail), "uniform": True, "items": [], "location": "root"}
+
+
+def update_coupang_shipping_partial(seller_product_id, days, same_day):
+    """상품 수정(승인불필요) API로 출고 소요일/당일출고 설정만 바꾼다.
+    same_day: {"active": bool, "hour": int, "minute": int}"""
+    if not all([VENDOR_ID, ACCESS_KEY, SECRET_KEY]):
+        return False, "쿠팡 API 키(COUPANG_VENDOR_ID/ACCESS_KEY/SECRET_KEY)가 config.py에 설정되지 않았습니다."
+
+    body = {
+        "sellerProductId": int(seller_product_id),
+        "outboundShippingTimeDay": int(days),
+        "sameDayShipping": {
+            "active": bool(same_day.get("active")),
+            "cutOffTimeHour": int(same_day.get("hour") or 10),
+            "cutOffTimeMinute": 0 if same_day.get("active") else int(same_day.get("minute") or 0),
+        },
+    }
+    uri = f"/v2/providers/seller_api/apis/api/v1/marketplace/seller-products/{seller_product_id}/partial"
+    url = f"https://api-gateway.coupang.com{uri}"
+    auth_header = generate_coupang_signature("PUT", uri)
+    headers = {"Authorization": auth_header, "Content-Type": "application/json;charset=UTF-8", "Accept": "application/json"}
+
+    res = _request("PUT", url, headers=headers, json=body)
+    if res.status_code == 200:
+        try:
+            code = (res.json() or {}).get("code")
+        except ValueError:
+            code = None
+        if code and str(code).upper() not in ("SUCCESS", "200"):
+            return False, f"쿠팡 응답 code={code} — {res.text[:300]}"
+        return True, "성공"
+    return False, f"쿠팡 거부: HTTP {res.status_code} — {res.text[:300]}"

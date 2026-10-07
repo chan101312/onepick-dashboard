@@ -15,6 +15,7 @@ import StockAuditTab from './components/StockAuditTab'; // 💡 재고 실사 (�
 import DeadstockPromotionTab from './components/DeadstockPromotionTab'; // 💡 재고 처분 추천
 import SurgeChannelExpansionTab from './components/SurgeChannelExpansionTab'; // 💡 채널 확장 추천
 import FeeAnalysisTab from './components/FeeAnalysisTab'; // 💡 수수료 분석
+import FrozenShippingTab from './components/FrozenShippingTab'; // 💡 냉동제품 출고 소요일 (쿠팡)
 import { loadDismissed, signature } from './components/reorderAlertUtils';
 import { useTheme } from './ThemeContext.jsx';
 import { Emoji, Sun, Moon, Dot } from './components/Icons';
@@ -150,6 +151,7 @@ function App() {
               {activeTab === 'sales_decline' && <SalesDeclineTab />}
               {activeTab === 'sales_surge' && <SalesSurgeTab />}
               {activeTab === 'stock_reconcile' && <StockReconcileTab />}
+              {activeTab === 'frozen_shipping' && <FrozenShippingTab />}
               {activeTab === 'stock_audit' && <StockAuditTab />}
               {activeTab === 'deadstock_promotion' && <DeadstockPromotionTab />}
               {activeTab === 'surge_channel_expansion' && <SurgeChannelExpansionTab />}
