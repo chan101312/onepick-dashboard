@@ -388,3 +388,24 @@ def update_coupang_shipping_partial(seller_product_id, days, same_day):
         print(f"[쿠팡 출고소요일] partial 수정 sellerProductId={seller_product_id} body={json.dumps(body, ensure_ascii=False)} → {res.text[:300]}")
         return True, f"성공 — 쿠팡 응답: {res.text[:200]}"
     return False, f"쿠팡 거부: HTTP {res.status_code} — {res.text[:300]}"
+
+
+def get_coupang_item_inventory(vendor_item_id):
+    """옵션(vendorItemId) 단위 재고/가격/판매상태 조회 — "상품 아이템별 수량/가격/상태 조회" API.
+    상품 목록/상세 응답에는 판매 상태가 없고(statusName은 승인 상태), 여기의 onSale(판매 여부)과
+    amountInStock(잔여 수량)이 실제 판매 상태다. 실패하면 None을 돌려주고 LAST_ERROR에 원인을 남긴다."""
+    if not all([VENDOR_ID, ACCESS_KEY, SECRET_KEY]) or not vendor_item_id:
+        return None
+
+    uri = f"/v2/providers/seller_api/apis/api/v1/marketplace/vendor-items/{vendor_item_id}/inventories"
+    url = f"https://api-gateway.coupang.com{uri}"
+    auth_header = generate_coupang_signature("GET", uri)
+    headers = {"Authorization": auth_header, "Content-Type": "application/json;charset=UTF-8", "Accept": "application/json"}
+
+    res = _request("GET", url, headers=headers)
+    if res.status_code != 200:
+        print(f"[쿠팡 판매상태] 옵션 조회 실패 (vendorItemId={vendor_item_id}): HTTP {res.status_code} — {res.text[:300]}")
+        LAST_ERROR.clear()
+        LAST_ERROR.update({"where": f"옵션 판매상태 조회({vendor_item_id})", "status": res.status_code, "message": res.text[:300]})
+        return None
+    return (res.json() or {}).get("data")

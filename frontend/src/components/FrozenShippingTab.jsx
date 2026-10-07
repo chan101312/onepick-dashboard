@@ -24,6 +24,13 @@ function describeError(prefix, status, result, text) {
   return `${prefix} — HTTP ${status}${body ? `: ${typeof body === 'string' ? body : JSON.stringify(body)}` : ''}${hint}`;
 }
 
+// 실제 판매 상태(옵션별 onSale/재고 기준). status_name은 승인 상태라 쓰지 않는다.
+// 품절(판매 중인데 재고 0)은 판매 중으로 본다 — 재고가 다시 들어오면 그때의 출고 소요일 약속으로 바로 팔리기 때문.
+const SALE_LABEL = { on: '판매중', soldout: '품절', stopped: '판매중지', unknown: '확인 실패' };
+const SALE_COLOR = { on: 'var(--text)', soldout: 'var(--amber)', stopped: 'var(--text-3)', unknown: 'var(--danger)' };
+const saleStatusOf = (p) => p.sale?.status || 'unknown';
+const isSelling = (p) => ['on', 'soldout'].includes(saleStatusOf(p));
+
 function modeLabel(p) {
   if (!p) return '-';
   let s;
@@ -60,7 +67,9 @@ export default function FrozenShippingTab() {
   const [days, setDays] = useState(2);
   const [defaultCutoff, setDefaultCutoff] = useState('');
   // "변경 필요" 항목은 기본 체크 — 사람이 체크를 해제한 것만 기억한다
-  const [unchecked, setUnchecked] = useState({});
+  // 체크 기본값은 "변경 필요 + 판매 중(품절 포함)" — 사람이 바꾼 체크만 기억한다(true/false)
+  const [checkOverride, setCheckOverride] = useState({});
+  const [includeStopped, setIncludeStopped] = useState(false);
 
   const [job, setJob] = useState(null);
   const pollRef = useRef(null);
@@ -116,9 +125,17 @@ export default function FrozenShippingTab() {
   }, [fetchProducts, fetchBackups]);
 
   const daysNum = Number(days);
-  const previews = rows.map((p) => ({ p, ...previewOf(p, target, daysNum, defaultCutoff) }));
+  const visibleRows = includeStopped ? rows : rows.filter((p) => saleStatusOf(p) !== 'stopped');
+  const hiddenStoppedCount = rows.length - visibleRows.length;
+  const previews = visibleRows.map((p) => {
+    const pv = previewOf(p, target, daysNum, defaultCutoff);
+    const id = p.seller_product_id;
+    const selectable = pv.needed && !pv.blocked;
+    const isChecked = selectable && (checkOverride[id] ?? isSelling(p));
+    return { p, ...pv, selectable, isChecked };
+  });
 
-  const selectedIds = previews.filter((x) => !unchecked[x.p.seller_product_id] && x.needed && !x.blocked).map((x) => x.p.seller_product_id);
+  const selectedIds = previews.filter((x) => x.isChecked).map((x) => x.p.seller_product_id);
   const running = job && !job.done;
 
   const pollJob = (jobId) => {
@@ -235,17 +252,21 @@ export default function FrozenShippingTab() {
       )}
 
       <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '12px', flexWrap: 'wrap', fontSize: '13px' }}>
-        <label><input type="radio" checked={target === 'hold'} onChange={() => { setTarget('hold'); setUnchecked({}); }} /> 출고 중단 (</label>
+        <label><input type="radio" checked={target === 'hold'} onChange={() => { setTarget('hold'); setCheckOverride({}); }} /> 출고 중단 (</label>
         <input type="number" min={2} max={20} value={days} onChange={(e) => setDays(e.target.value)} style={{ ...input, width: '56px' }} disabled={target !== 'hold'} />
         <span>일)로 바꾸기</span>
-        <label style={{ marginLeft: '8px' }}><input type="radio" checked={target === 'sameday'} onChange={() => { setTarget('sameday'); setUnchecked({}); }} /> 당일 출고로 되돌리기</label>
+        <label style={{ marginLeft: '8px' }}><input type="radio" checked={target === 'sameday'} onChange={() => { setTarget('sameday'); setCheckOverride({}); }} /> 당일 출고로 되돌리기</label>
         {target === 'sameday' && (
           <span style={{ color: 'var(--text-3)' }}>
             기록 없는 상품의 기본 마감시각
             <input type="number" min={10} max={23} value={defaultCutoff} placeholder="예: 15" onChange={(e) => setDefaultCutoff(e.target.value)} style={{ ...input, width: '64px', margin: '0 4px' }} />시
           </span>
         )}
-        <button className="tab-icon-btn" onClick={handleApply} disabled={!selectedIds.length || running} style={{ marginLeft: 'auto' }}>
+        <label style={{ marginLeft: 'auto', color: 'var(--text-3)' }}>
+          <input type="checkbox" checked={includeStopped} onChange={(e) => setIncludeStopped(e.target.checked)} /> 판매 중지 상품 포함 보기
+          {!includeStopped && hiddenStoppedCount > 0 && ` (${hiddenStoppedCount}개 숨김)`}
+        </label>
+        <button className="tab-icon-btn" onClick={handleApply} disabled={!selectedIds.length || running}>
           <Emoji>🚀</Emoji> 체크한 {selectedIds.length}개 쿠팡에 반영
         </button>
       </div>
@@ -264,12 +285,12 @@ export default function FrozenShippingTab() {
               </tr>
             </thead>
             <tbody>
-              {previews.length > 0 ? previews.map(({ p, after, needed, blocked }) => (
+              {previews.length > 0 ? previews.map(({ p, after, needed, blocked, selectable, isChecked }) => (
                 <tr key={p.seller_product_id} style={{ borderTop: '1px solid var(--border)', opacity: needed ? 1 : 0.55 }}>
                   <td style={td}>
-                    <input type="checkbox" disabled={!needed || !!blocked || running}
-                      checked={!unchecked[p.seller_product_id] && needed && !blocked}
-                      onChange={(e) => setUnchecked((c) => ({ ...c, [p.seller_product_id]: !e.target.checked }))} />
+                    <input type="checkbox" disabled={!selectable || running}
+                      checked={isChecked}
+                      onChange={(e) => setCheckOverride((c) => ({ ...c, [p.seller_product_id]: e.target.checked }))} />
                   </td>
                   <td style={{ ...td, fontWeight: 600 }}>
                     {p.name}
@@ -280,7 +301,15 @@ export default function FrozenShippingTab() {
                   <td style={{ ...td, color: blocked ? 'var(--danger)' : 'var(--text)' }}>
                     {needed ? (blocked || after) : '변경 불필요'}
                   </td>
-                  <td style={{ ...td, color: 'var(--text-3)' }}>{p.status_name || '-'}</td>
+                  <td style={{ ...td, color: SALE_COLOR[saleStatusOf(p)], fontWeight: 600 }}>
+                    {p.sale ? SALE_LABEL[saleStatusOf(p)] : '조회 필요'}
+                    {p.sale && p.sale.total > 1 && (
+                      <div style={{ fontSize: '11px', fontWeight: 400, color: 'var(--text-3)' }}>옵션 {p.sale.total}개 중 {p.sale.on_sale}개 판매중</div>
+                    )}
+                    {p.sale?.failed > 0 && (
+                      <div style={{ fontSize: '11px', fontWeight: 400, color: 'var(--danger)' }}>옵션 {p.sale.failed}개 조회 실패</div>
+                    )}
+                  </td>
                   <td style={td}>
                     <button className="tab-icon-btn" disabled={running} onClick={() => (p.source === 'added' ? deleteList('added', p.seller_product_id) : postList('excluded', p))}>
                       {p.source === 'added' ? '추가 취소' : '제외'}

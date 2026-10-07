@@ -4,6 +4,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from threading import Lock, Thread
+from concurrent.futures import ThreadPoolExecutor
 
 from typing import Optional
 
@@ -109,8 +110,39 @@ def _snapshot(pid, name):
         "uniform": st["uniform"],
         "location": st["location"],
         "option_count": len(detail.get("items") or []),
+        "vendor_item_ids": [it.get("vendorItemId") for it in (detail.get("items") or []) if it.get("vendorItemId")],
         "mode": _mode_of(st["days"], st["same_day"]),
     }
+
+
+def _sale_state(vendor_item_ids):
+    """옵션별 판매 상태를 모아 상품 단위로 판정한다.
+    on: 판매 중인 옵션 중 재고가 있는 게 하나라도 있음 / soldout: 판매 중인 옵션은 있지만 재고가 모두 0 /
+    stopped: 판매 중인 옵션이 하나도 없음 / unknown: 조회 실패로 판단 불가.
+    옵션 일부만 판매 중이어도 상품은 판매 중으로 본다(그 옵션으로 주문이 들어오므로)."""
+    items, failed = [], 0
+    for vid in vendor_item_ids:
+        data = coupang_api.get_coupang_item_inventory(vid)
+        time.sleep(0.15)
+        on_sale = data.get("onSale") if isinstance(data, dict) else None
+        if on_sale is None:
+            failed += 1
+            items.append({"vendorItemId": vid, "onSale": None, "amountInStock": None})
+            continue
+        if isinstance(on_sale, str):
+            on_sale = on_sale.strip().lower() in ("true", "y", "yes", "1")
+        items.append({"vendorItemId": vid, "onSale": bool(on_sale), "amountInStock": data.get("amountInStock")})
+    on = [i for i in items if i["onSale"]]
+    in_stock = [i for i in on if (i["amountInStock"] or 0) > 0]
+    if in_stock:
+        status = "on"
+    elif on:
+        status = "soldout"
+    elif failed:
+        status = "unknown"
+    else:
+        status = "stopped"
+    return {"status": status, "on_sale": len(on), "total": len(items), "failed": failed, "items": items}
 
 
 def _coupang_error(prefix):
@@ -120,10 +152,12 @@ def _coupang_error(prefix):
     return f"{prefix} — {e.get('where', '')}: HTTP {e.get('status')} {e.get('message', '')}"
 
 
-def _row_of(pid, name, lst, cutoffs):
+def _row_of(pid, name, lst, cutoffs, with_sale=True):
     snap = _snapshot(pid, name)
     if not snap:
         return None
+    if with_sale:
+        snap["sale"] = _sale_state(snap["vendor_item_ids"])
     snap["source"] = "added" if pid in lst["added"] else "auto"
     snap["remembered_cutoff"] = cutoffs.get(pid) or (
         {"hour": snap["same_day"]["hour"], "minute": snap["same_day"].get("minute") or 0}
@@ -132,13 +166,15 @@ def _row_of(pid, name, lst, cutoffs):
 
 
 # ---------- 목록 조회 (백그라운드 + 캐시) ----------
-# 냉동 상품마다 상세 조회를 1번씩 해야 해서(상품 수 × 약 0.5초) 상품이 많으면 터널 100초 제한을 넘는다.
+# 냉동 상품마다 상세 조회 1번 + 옵션마다 판매상태 조회 1번이 필요하다. 쿠팡 상품 목록 API에는 판매상태 필터가
+# 없어서(승인상태 status만 있음) 상세 조회 전에 걸러낼 수 없다. 실측 상세 조회만으로 122개에 93.4초였다.
 # 그래서 조회는 백그라운드 스레드로 돌리고, 결과는 캐시 파일에 남겨 탭을 열면 바로 마지막 결과를 보여준다.
 # 캐시가 오래됐거나(10분) 새로고침을 누르면 백그라운드 재조회를 시작하고, 프론트는 진행 상황만 폴링한다.
 CACHE_FILE = "frozen_shipping_cache.json"
 LIST_REFRESH_TTL_SEC = 600
 _refresh = {"running": False, "done": 0, "total": 0, "error": None, "started_at": None, "finished_at": None}
 _refresh_lock = Lock()
+REFRESH_WORKERS = 2
 
 
 def _load_cache():
@@ -180,20 +216,30 @@ def _run_refresh():
 
         cutoffs = _load_json(STATE_FILE, {}).get("sameday_cutoff", {})
         rows, failed = [], []
-        for pid, name in sorted(targets.items(), key=lambda x: x[1]):
-            coupang_api.LAST_ERROR.clear()
+        done_lock = Lock()
+
+        def work(item):
+            pid, name = item
+            err = None
             try:
                 row = _row_of(pid, name, lst, cutoffs)
+                if not row:
+                    e = dict(coupang_api.LAST_ERROR)
+                    err = f"HTTP {e.get('status')} {e.get('message', '')}".strip() if e else "응답 없음"
             except Exception as e:
-                row, coupang_api.LAST_ERROR["message"] = None, f"{type(e).__name__}: {e}"
-            if row:
-                rows.append(row)
-            else:
-                e = coupang_api.LAST_ERROR
-                failed.append({"seller_product_id": pid, "name": name,
-                               "error": f"HTTP {e.get('status')} {e.get('message', '')}".strip() if e else "응답 없음"})
-            _refresh["done"] += 1
-            time.sleep(0.15)
+                row, err = None, f"{type(e).__name__}: {e}"
+            with done_lock:
+                if row:
+                    rows.append(row)
+                else:
+                    failed.append({"seller_product_id": pid, "name": name, "error": err})
+                _refresh["done"] += 1
+
+        # 2개씩 동시에 조회한다(각 작업 안에서 호출마다 0.15초 간격 → 전체 초당 약 4~6회).
+        # 쿠팡 문서에 속도 제한 수치가 없어 보수적으로 2로 둔다. 429가 나면 실패 목록에 원인이 그대로 표시된다.
+        with ThreadPoolExecutor(max_workers=REFRESH_WORKERS) as pool:
+            list(pool.map(work, sorted(targets.items(), key=lambda x: x[1])))
+        rows.sort(key=lambda r: r.get("name", ""))
         _save_cache({"rows": rows, "failed": failed, "checked_at": _now_str(), "checked_ts": time.time(),
                      "total_products": len(products), "elapsed_sec": round(time.time() - t0, 1)})
         if not rows and failed:
