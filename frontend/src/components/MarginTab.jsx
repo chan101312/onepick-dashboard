@@ -226,7 +226,11 @@ export default function MarginTab() {
   // ✏️ 상품명 변경 추적 — 채널연결(channel_link.json) 등은 상품명을 키로 저장돼서 이름을 바꾸면 끊긴다.
   // 상품명 칸을 처음 고칠 때 원래 이름을 { 행ID: 원래이름 }으로 기억해두고, 저장할 때 바뀐 것만
   // renames:[{old_name,new_name}]로 보내 서버가 연결을 새 이름으로 옮기게 한다. 저장 성공/재로드 시 비운다.
-  const originalNamesRef = useRef({});
+  // 화면 렌더(채널 ✓ 뱃지·채널 연결 버튼)에서도 "저장된 이름"으로 써야 해서 ref가 아니라 state로 둔다.
+  const [originalNames, setOriginalNames] = useState({});
+  // 마지막으로 불러오거나 저장한 원가표의 상품명 목록 — "원가표에 없는 이름으로 남은 채널 연결"은
+  // 입력 중인 값이 아니라 이 목록 기준으로 계산한다(한 글자만 지워도 끊긴 연결로 잡히던 문제).
+  const [savedNames, setSavedNames] = useState([]);
   const [renameNotice, setRenameNotice] = useState(null); // { moved: [...], warnings: [...] }
   // 🔌 끊긴 연결 정리 — 어느 옛 이름을 옮기는 중인지(null이면 닫힘)와 원가표 행 검색어
   const [orphanMoveFor, setOrphanMoveFor] = useState(null);
@@ -548,8 +552,9 @@ export default function MarginTab() {
       .then(res => res.json())
       .then(data => {
         if (data.status === 'success') {
-          originalNamesRef.current = {};
+          setOriginalNames({});
           const recalculated = recalcFullDataWithFees(data.full_data || [], fees);
+          setSavedNames(recalculated.map(r => String(r['온라인 상품명'] || r['상품명'] || '').trim()));
           setFullData(recalculated);
           setSummaryData(buildSummaryDataFromFull(recalculated));
           setCurrentFileName("online.csv"); 
@@ -618,8 +623,9 @@ export default function MarginTab() {
       .then(res => res.json())
       .then(data => {
         if (data.status === 'success') {
-          originalNamesRef.current = {};
+          setOriginalNames({});
           const recalculated = recalcFullDataWithFees(data.full_data || [], fees);
+          setSavedNames(recalculated.map(r => String(r['온라인 상품명'] || r['상품명'] || '').trim()));
           setFullData(recalculated);
           setSummaryData(buildSummaryDataFromFull(recalculated));
           setCurrentFileName(data.saved_as);
@@ -638,8 +644,8 @@ export default function MarginTab() {
     const out = [];
     (rows || []).forEach((row) => {
       const rid = row && row['행ID'];
-      if (!rid || !(rid in originalNamesRef.current)) return;
-      const oldName = originalNamesRef.current[rid];
+      if (!rid || !(rid in originalNames)) return;
+      const oldName = originalNames[rid];
       const newName = String(row['온라인 상품명'] || row['상품명'] || '').trim();
       // 방금 추가한 행의 자리표시 이름은 연결이 있을 수 없으니 보내지 않는다
       if (!oldName || oldName === '신규 상품명 입력' || !newName || oldName === newName) return;
@@ -675,7 +681,8 @@ export default function MarginTab() {
       console.log('[DEBUG] 저장 응답:', data);
       console.log('[DEBUG] data.price_changes:', data.price_changes, '/ 개수:', Array.isArray(data.price_changes) ? data.price_changes.length : 'N/A(배열 아님)');
       if (data.status === 'success') {
-        originalNamesRef.current = {};
+        setOriginalNames({});
+        setSavedNames((dataToUpdate || []).map(r => String(r['온라인 상품명'] || r['상품명'] || '').trim()));
         const moved = (Array.isArray(data.renamed) ? data.renamed : []).filter(r => (r.channels || []).length > 0 || r.fee_mappings > 0);
         const renameWarnings = Array.isArray(data.rename_warnings) ? data.rename_warnings : [];
         if (moved.length > 0 || renameWarnings.length > 0) {
@@ -818,8 +825,9 @@ export default function MarginTab() {
     } else {
       const row = newData[globalIndex];
       const rid = row && row['행ID'];
-      if (rid && !(rid in originalNamesRef.current)) {
-        originalNamesRef.current[rid] = String(row['온라인 상품명'] || row['상품명'] || '').trim();
+      if (rid && !(rid in originalNames)) {
+        const before = String(row['온라인 상품명'] || row['상품명'] || '').trim();
+        setOriginalNames(prev => (rid in prev ? prev : { ...prev, [rid]: before }));
       }
       newData[globalIndex][column] = newValue;
     }
@@ -1130,13 +1138,13 @@ export default function MarginTab() {
 
   const safeFullData = fullData || [];
   // 원가표에 없는 이름으로 남아 있는 채널 연결 — 예전에 이름을 바꿔서 끊긴 연결 등. 보고 다시 붙이도록 목록만 보여준다.
-  const marginNameSet = new Set(safeFullData.map(r => String((r && (r['온라인 상품명'] || r['상품명'])) || '').trim()));
+  const savedNameSet = new Set(savedNames);
   const orphanChannelLinks = fullData
-    ? Object.entries(channelLinks || {}).filter(([name]) => !marginNameSet.has(String(name).trim()))
+    ? Object.entries(channelLinks || {}).filter(([name]) => !savedNameSet.has(String(name).trim()))
     : [];
   const orphanMoveTokens = orphanMoveQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const orphanMoveMatches = orphanMoveTokens.length
-    ? [...marginNameSet].filter(n => n && orphanMoveTokens.every(t => n.toLowerCase().includes(t))).slice(0, 8)
+    ? [...savedNameSet].filter(n => n && orphanMoveTokens.every(t => n.toLowerCase().includes(t))).slice(0, 8)
     : [];
 
   const moveOrphanLink = async (oldName, newName) => {
@@ -1508,7 +1516,8 @@ export default function MarginTab() {
                     const vatText = vatInfo
                       ? (vatInfo.min === vatInfo.max ? `${vatInfo.min.toLocaleString()}원` : `${vatInfo.min.toLocaleString()}~${vatInfo.max.toLocaleString()}원`)
                       : '-';
-                    const productName = row['온라인 상품명'] || row['상품명'] || '';
+                    // 상품명을 고치는 중(저장 전)에도 연결은 저장된 이름에 붙어 있으므로 원래 이름 기준으로 보여준다
+                    const productName = (row['행ID'] && originalNames[row['행ID']]) || row['온라인 상품명'] || row['상품명'] || '';
                     const linkedChannels = channelLinks[productName] || {};
                     return (
                       <tr key={globalIndex} style={{ borderBottom: '1px solid var(--border)', backgroundColor: marginInfo.isLow ? 'color-mix(in srgb, var(--danger) 5%, transparent)' : 'transparent' }}>
