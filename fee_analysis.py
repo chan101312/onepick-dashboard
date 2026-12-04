@@ -425,6 +425,21 @@ def _save_fee_mapping(entries):
         json.dump(entries, f, ensure_ascii=False, indent=2)
 
 
+def rename_margin_product_in_fee_mapping(old_name, new_name):
+    """마진산출장부에서 상품명을 바꿨을 때(server.py update_margin) 수동 매핑이 가리키는
+    margin_product_name을 새 이름으로 옮긴다. 옮긴 항목 수를 반환."""
+    with _fee_mapping_lock:
+        entries = _load_fee_mapping()
+        moved = 0
+        for e in entries:
+            if e.get("margin_product_name") == old_name:
+                e["margin_product_name"] = new_name
+                moved += 1
+        if moved:
+            _save_fee_mapping(entries)
+    return moved
+
+
 def _build_manual_mapping_index(entries):
     """{(channel, settle_id): margin_product_name} — settle_id가 없는 항목은
     {(channel, settle_name): margin_product_name}으로 이름 기준 폴백 인덱스에 넣는다."""

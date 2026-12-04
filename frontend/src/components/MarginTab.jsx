@@ -223,6 +223,12 @@ export default function MarginTab() {
   const [selectedOptionByChannel, setSelectedOptionByChannel] = useState({}); // { naver: {id,name}|null, coupang: {...} }
   const latestOptionRequestRef = useRef({}); // { naver: candidateId, coupang: candidateId } - 최신 요청만 반영하기 위한 레퍼런스
 
+  // ✏️ 상품명 변경 추적 — 채널연결(channel_link.json) 등은 상품명을 키로 저장돼서 이름을 바꾸면 끊긴다.
+  // 상품명 칸을 처음 고칠 때 원래 이름을 { 행ID: 원래이름 }으로 기억해두고, 저장할 때 바뀐 것만
+  // renames:[{old_name,new_name}]로 보내 서버가 연결을 새 이름으로 옮기게 한다. 저장 성공/재로드 시 비운다.
+  const originalNamesRef = useRef({});
+  const [renameNotice, setRenameNotice] = useState(null); // { moved: [...], warnings: [...] }
+
   // 💰 원가 저장 시 채널 가격 변경 미리보기
   const [priceChanges, setPriceChanges] = useState(null); // null이면 모달 닫힘, 배열이면 열림
   const [priceChangeSelected, setPriceChangeSelected] = useState({}); // { idx: boolean }
@@ -538,6 +544,7 @@ export default function MarginTab() {
       .then(res => res.json())
       .then(data => {
         if (data.status === 'success') {
+          originalNamesRef.current = {};
           const recalculated = recalcFullDataWithFees(data.full_data || [], fees);
           setFullData(recalculated);
           setSummaryData(buildSummaryDataFromFull(recalculated));
@@ -607,6 +614,7 @@ export default function MarginTab() {
       .then(res => res.json())
       .then(data => {
         if (data.status === 'success') {
+          originalNamesRef.current = {};
           const recalculated = recalcFullDataWithFees(data.full_data || [], fees);
           setFullData(recalculated);
           setSummaryData(buildSummaryDataFromFull(recalculated));
@@ -622,8 +630,23 @@ export default function MarginTab() {
       .catch(err => { console.error('계산 에러:', err); setIsCalculating(false); });
   };
 
+  const collectRenames = (rows) => {
+    const out = [];
+    (rows || []).forEach((row) => {
+      const rid = row && row['행ID'];
+      if (!rid || !(rid in originalNamesRef.current)) return;
+      const oldName = originalNamesRef.current[rid];
+      const newName = String(row['온라인 상품명'] || row['상품명'] || '').trim();
+      // 방금 추가한 행의 자리표시 이름은 연결이 있을 수 없으니 보내지 않는다
+      if (!oldName || oldName === '신규 상품명 입력' || !newName || oldName === newName) return;
+      out.push({ old_name: oldName, new_name: newName });
+    });
+    return out;
+  };
+
   const updateMarginWithData = (dataToUpdate, currentFees, showAlert = true) => {
     setIsCalculating(true);
+    const renames = collectRenames(dataToUpdate);
     fetch(`${API_BASE}/api/margin/update`, {
       method: 'POST', 
       headers: { 
@@ -639,7 +662,8 @@ export default function MarginTab() {
         fee_sikbom: currentFees.sikbom,
         esangin_link: linkingAlert
           ? { key: linkingAlert.id, name: linkingAlert.name, spec: linkingAlert.spec || '' }
-          : null
+          : null,
+        renames
       })
     })
     .then(res => res.json())
@@ -647,6 +671,13 @@ export default function MarginTab() {
       console.log('[DEBUG] 저장 응답:', data);
       console.log('[DEBUG] data.price_changes:', data.price_changes, '/ 개수:', Array.isArray(data.price_changes) ? data.price_changes.length : 'N/A(배열 아님)');
       if (data.status === 'success') {
+        originalNamesRef.current = {};
+        const moved = (Array.isArray(data.renamed) ? data.renamed : []).filter(r => (r.channels || []).length > 0 || r.fee_mappings > 0);
+        const renameWarnings = Array.isArray(data.rename_warnings) ? data.rename_warnings : [];
+        if (moved.length > 0 || renameWarnings.length > 0) {
+          setRenameNotice({ moved, warnings: renameWarnings });
+          fetchChannelLinks();
+        }
         const source = data.full_data || dataToUpdate || [];
         const recalculated = recalcFullDataWithFees(source, currentFees);
         setFullData(recalculated);
@@ -781,6 +812,11 @@ export default function MarginTab() {
       const numericValue = parseFloat(newValue);
       newData[globalIndex][column] = isNaN(numericValue) ? 0 : numericValue;
     } else {
+      const row = newData[globalIndex];
+      const rid = row && row['행ID'];
+      if (rid && !(rid in originalNamesRef.current)) {
+        originalNamesRef.current[rid] = String(row['온라인 상품명'] || row['상품명'] || '').trim();
+      }
       newData[globalIndex][column] = newValue;
     }
     const recalculated = recalcFullDataWithFees(newData, fees);
@@ -1089,6 +1125,11 @@ export default function MarginTab() {
   };
 
   const safeFullData = fullData || [];
+  // 원가표에 없는 이름으로 남아 있는 채널 연결 — 예전에 이름을 바꿔서 끊긴 연결 등. 보고 다시 붙이도록 목록만 보여준다.
+  const marginNameSet = new Set(safeFullData.map(r => String((r && (r['온라인 상품명'] || r['상품명'])) || '').trim()));
+  const orphanChannelLinks = fullData
+    ? Object.entries(channelLinks || {}).filter(([name]) => !marginNameSet.has(String(name).trim()))
+    : [];
   const safeSummaryData = summaryData || [];
 
   const linkedRowIdSet = new Set(linkRowIds.linked);
@@ -1310,6 +1351,35 @@ export default function MarginTab() {
           <span style={{ wordBreak: 'keep-all' }}>{linkNotice}</span>
           <button className="tab-icon-btn" onClick={() => setLinkNotice('')}>닫기</button>
         </div>
+      )}
+
+      {renameNotice && (
+        <div style={{ marginBottom: '10px', padding: '10px 14px', borderRadius: '12px', border: `1px solid ${renameNotice.warnings.length ? 'color-mix(in srgb, var(--amber) 45%, transparent)' : 'var(--border)'}`, background: renameNotice.warnings.length ? 'color-mix(in srgb, var(--amber) 8%, transparent)' : 'var(--surface)', fontSize: '13px', display: 'flex', justifyContent: 'space-between', gap: '8px', alignItems: 'flex-start' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', wordBreak: 'keep-all' }}>
+            {renameNotice.moved.map((r, i) => (
+              <span key={`m${i}`}>✅ 상품명 변경 "{r.old_name}" → "{r.new_name}": 연결을 새 이름으로 옮겼습니다{(r.channels || []).length ? ` (${r.channels.map(c => CHANNEL_LABELS[c] || c).join('·')})` : ''}{r.fee_mappings ? ` · 수수료분석 매핑 ${r.fee_mappings}건` : ''}</span>
+            ))}
+            {renameNotice.warnings.map((w, i) => (
+              <span key={`w${i}`} style={{ color: 'var(--amber)', fontWeight: 700 }}>⚠️ {w}</span>
+            ))}
+          </div>
+          <button className="tab-icon-btn" onClick={() => setRenameNotice(null)}>닫기</button>
+        </div>
+      )}
+
+      {orphanChannelLinks.length > 0 && (
+        <details style={{ marginBottom: '10px', padding: '10px 14px', borderRadius: '12px', border: '1px solid var(--border)', background: 'var(--surface)', fontSize: '13px' }}>
+          <summary style={{ cursor: 'pointer', fontWeight: 700 }}>🔌 원가표에 없는 이름으로 남은 채널 연결 {orphanChannelLinks.length}건 <span style={{ fontWeight: 400, opacity: 0.7 }}>(이름을 바꿔 끊긴 연결일 수 있어요 — 해당 행에서 "채널 연결"로 다시 붙여주세요)</span></summary>
+          <ul style={{ margin: '8px 0 0', paddingLeft: '18px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            {orphanChannelLinks.map(([name, chans]) => (
+              <li key={name} style={{ wordBreak: 'keep-all' }}>
+                <b>{name}</b>
+                {' — '}
+                {Object.entries(chans || {}).map(([c, l]) => `${CHANNEL_LABELS[c] || c}: ${(l && l.name) || (l && l.id) || ''}${l && l.option_name ? ` (${l.option_name})` : ''}`).join(' / ')}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       <div ref={tableSectionRef} style={{ marginBottom: '14px', padding: '14px', backgroundColor: 'var(--surface)', borderRadius: '16px', display: 'flex', alignItems: 'center', gap: '10px', border: '1px solid var(--border)' }}>

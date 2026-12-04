@@ -441,6 +441,60 @@ async def calculate_margin(file: UploadFile = File(None)):
         return {"status": "success", "full_data": current_margin_data, "summary_data": summary, "saved_as": os.path.basename(MARGIN_FILE_PATH)}
     except Exception as e: return {"status": "error", "message": str(e)}
 
+def _margin_row_name(row):
+    return str((row or {}).get("온라인 상품명") or (row or {}).get("상품명") or "").strip()
+
+
+def _migrate_margin_renames(renames, new_rows):
+    """마진산출장부에서 바뀐 상품명({old_name, new_name} 목록)에 맞춰 이름을 키로 쓰는 저장소를 옮긴다.
+    - channel_link.json: 키(상품명)를 새 이름으로
+    - fee_analysis_mapping.json: margin_product_name 값을 새 이름으로
+    (E상인 연결 margin_esangin_links.json과 그룹은 행ID/그룹ID 기준이라 옮길 필요 없음)
+    안전장치 — 아래 경우엔 옮기지 않고 경고만 남긴다:
+    - 새 이름을 다른 행도 쓰고 있음(어느 행의 연결인지 모호해짐)
+    - 옛 이름을 아직 다른 행이 쓰고 있음(옮기면 그 행의 연결이 끊김)
+    - 새 이름으로 된 채널 연결이 이미 있음(덮어쓰면 기존 연결이 사라짐)"""
+    renamed, warnings = [], []
+    if not isinstance(renames, list) or not renames:
+        return {"renamed": renamed, "rename_warnings": warnings}
+
+    name_counts = Counter(_margin_row_name(r) for r in new_rows)
+    with _channel_link_lock:
+        links = _load_json_file(CHANNEL_LINK_FILE, {})
+        links_changed = False
+        for item in renames:
+            if not isinstance(item, dict):
+                continue
+            old = str(item.get("old_name") or "").strip()
+            new = str(item.get("new_name") or "").strip()
+            if not old or not new or old == new:
+                continue
+            if name_counts[new] > 1:
+                warnings.append(f"'{old}' → '{new}': 같은 이름의 행이 이미 있어 연결을 옮기지 않았습니다.")
+                continue
+            if name_counts[old] > 0:
+                warnings.append(f"'{old}' → '{new}': 옛 이름을 쓰는 다른 행이 남아 있어 연결을 옮기지 않았습니다.")
+                continue
+            if old in links and new in links:
+                warnings.append(f"'{old}' → '{new}': '{new}' 이름의 채널 연결이 이미 있어 옮기지 않았습니다.")
+                continue
+            moved_channels = []
+            if old in links:
+                links[new] = links.pop(old)
+                moved_channels = sorted(links[new].keys())
+                links_changed = True
+            fee_moved = 0
+            try:
+                from fee_analysis import rename_margin_product_in_fee_mapping
+                fee_moved = rename_margin_product_in_fee_mapping(old, new)
+            except Exception as e:
+                warnings.append(f"'{old}' → '{new}': 수수료분석 수동매핑 이전 실패 ({e})")
+            renamed.append({"old_name": old, "new_name": new, "channels": moved_channels, "fee_mappings": fee_moved})
+        if links_changed:
+            _save_json_file(CHANNEL_LINK_FILE, links)
+    return {"renamed": renamed, "rename_warnings": warnings}
+
+
 @app.post("/api/margin/update")
 async def update_margin(request: Request):
     global current_margin_data
@@ -457,6 +511,22 @@ async def update_margin(request: Request):
             except Exception as e:
                 print(f"[가격변경감지] 이전 단가표 읽기 실패(무시하고 계속): {e}")
 
+        # 상품명 변경 → 이름을 키로 쓰는 연결(채널연결/수수료분석 수동매핑)을 새 이름으로 옮긴다.
+        # 가격 변경 감지보다 먼저 해야 이름 바뀐 행도 옛 판매가와 비교되고 채널 연결을 찾는다.
+        rename_result = {"renamed": [], "rename_warnings": []}
+        try:
+            rename_result = _migrate_margin_renames(data.get("renames"), new_rows)
+        except Exception as e:
+            print(f"[상품명변경] 연결 이전 실패(저장은 계속): {e}")
+            rename_result["rename_warnings"].append(f"연결 이전 중 오류: {e}")
+        moved = {r["old_name"]: r["new_name"] for r in rename_result["renamed"]}
+        if moved:
+            old_rows = [
+                {**r, "온라인 상품명": moved[_margin_row_name(r)]}
+                if _margin_row_name(r) in moved else r
+                for r in old_rows
+            ]
+
         channel_links = _load_json_file(CHANNEL_LINK_FILE, {})
         price_changes = _compute_price_changes(old_rows, new_rows, channel_links)
 
@@ -471,7 +541,7 @@ async def update_margin(request: Request):
             esangin_result = _sync_esangin_links_on_margin_save(old_rows, new_rows, data.get("esangin_link"))
         except Exception as e:
             print(f"[매입알림연동] 연결/확인 처리 실패(단가표 저장은 완료됨): {e}")
-        return {"status": "success", "price_changes": price_changes, **esangin_result}
+        return {"status": "success", "price_changes": price_changes, **esangin_result, **rename_result}
     except Exception as e: return {"status": "error", "message": str(e)}
 
 
