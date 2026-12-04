@@ -228,6 +228,10 @@ export default function MarginTab() {
   // renames:[{old_name,new_name}]로 보내 서버가 연결을 새 이름으로 옮기게 한다. 저장 성공/재로드 시 비운다.
   const originalNamesRef = useRef({});
   const [renameNotice, setRenameNotice] = useState(null); // { moved: [...], warnings: [...] }
+  // 🔌 끊긴 연결 정리 — 어느 옛 이름을 옮기는 중인지(null이면 닫힘)와 원가표 행 검색어
+  const [orphanMoveFor, setOrphanMoveFor] = useState(null);
+  const [orphanMoveQuery, setOrphanMoveQuery] = useState('');
+  const [orphanBusy, setOrphanBusy] = useState(false);
 
   // 💰 원가 저장 시 채널 가격 변경 미리보기
   const [priceChanges, setPriceChanges] = useState(null); // null이면 모달 닫힘, 배열이면 열림
@@ -1130,6 +1134,58 @@ export default function MarginTab() {
   const orphanChannelLinks = fullData
     ? Object.entries(channelLinks || {}).filter(([name]) => !marginNameSet.has(String(name).trim()))
     : [];
+  const orphanMoveTokens = orphanMoveQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const orphanMoveMatches = orphanMoveTokens.length
+    ? [...marginNameSet].filter(n => n && orphanMoveTokens.every(t => n.toLowerCase().includes(t))).slice(0, 8)
+    : [];
+
+  const moveOrphanLink = async (oldName, newName) => {
+    const src = Object.keys(channelLinks[oldName] || {});
+    const already = Object.keys(channelLinks[newName] || {}).filter(c => src.includes(c));
+    if (already.length) {
+      alert(`⚠️ "${newName}" 행에 이미 연결된 채널이 있어 옮기지 않습니다: ${already.map(c => CHANNEL_LABELS[c] || c).join(', ')}\n해당 행의 채널 연결을 먼저 해제하거나 이 옛 기록을 삭제하세요.`);
+      return;
+    }
+    if (!window.confirm(`"${oldName}"의 채널 연결(${src.map(c => CHANNEL_LABELS[c] || c).join('·')})을\n"${newName}" 행으로 옮기고 옛 이름 기록은 지울까요?`)) return;
+    setOrphanBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/channel-link/move`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ old_name: oldName, new_name: newName }),
+      });
+      const data = await res.json();
+      if (data.status === 'success') {
+        setRenameNotice({ moved: [{ old_name: oldName, new_name: newName, channels: data.moved_channels || [], fee_mappings: data.fee_mappings || 0 }], warnings: [] });
+        setOrphanMoveFor(null);
+        setOrphanMoveQuery('');
+      } else if (data.status === 'conflict') {
+        alert(`⚠️ ${data.message} (겹치는 채널: ${(data.conflicts || []).map(c => CHANNEL_LABELS[c] || c).join(', ')})`);
+      } else {
+        alert(data.message || '옮기기에 실패했습니다.');
+      }
+    } catch (err) {
+      alert(`옮기기 실패: 서버에 연결할 수 없습니다. (${err.message})`);
+    }
+    fetchChannelLinks();
+    setOrphanBusy(false);
+  };
+
+  const deleteOrphanLink = async (name) => {
+    const chans = Object.keys(channelLinks[name] || {}).map(c => CHANNEL_LABELS[c] || c).join('·');
+    if (!window.confirm(`"${name}" 이름으로 남은 채널 연결 기록(${chans})을 삭제할까요?\n채널(쿠팡/네이버/식봄) 쪽 상품은 그대로이고, 이 연결 기록만 지워집니다.`)) return;
+    setOrphanBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/channel-link?product_name=${encodeURIComponent(name)}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (data.status !== 'success') alert(data.message || '삭제에 실패했습니다.');
+      if (orphanMoveFor === name) setOrphanMoveFor(null);
+    } catch (err) {
+      alert(`삭제 실패: 서버에 연결할 수 없습니다. (${err.message})`);
+    }
+    fetchChannelLinks();
+    setOrphanBusy(false);
+  };
   const safeSummaryData = summaryData || [];
 
   const linkedRowIdSet = new Set(linkRowIds.linked);
@@ -1376,6 +1432,29 @@ export default function MarginTab() {
                 <b>{name}</b>
                 {' — '}
                 {Object.entries(chans || {}).map(([c, l]) => `${CHANNEL_LABELS[c] || c}: ${(l && l.name) || (l && l.id) || ''}${l && l.option_name ? ` (${l.option_name})` : ''}`).join(' / ')}
+                <span style={{ display: 'inline-flex', gap: '6px', marginLeft: '8px', verticalAlign: 'middle' }}>
+                  <button className="tab-icon-btn" disabled={orphanBusy} onClick={() => { setOrphanMoveFor(orphanMoveFor === name ? null : name); setOrphanMoveQuery(''); }}>{orphanMoveFor === name ? '닫기' : '이 행으로 옮기기'}</button>
+                  <button className="tab-icon-btn danger" disabled={orphanBusy} onClick={() => deleteOrphanLink(name)}>삭제</button>
+                </span>
+                {orphanMoveFor === name && (
+                  <div style={{ margin: '6px 0 4px', padding: '8px', borderRadius: '8px', background: 'var(--surface-2)', border: '1px solid var(--border)' }}>
+                    <input autoFocus type="text" value={orphanMoveQuery} onChange={(e) => setOrphanMoveQuery(e.target.value)} placeholder="옮길 원가표 상품 검색 (띄어쓰기로 여러 단어)" style={{ width: '100%', padding: '6px 8px', border: '1px solid var(--border)', borderRadius: '6px', background: 'var(--surface)', color: 'var(--text)', boxSizing: 'border-box' }} />
+                    {orphanMoveTokens.length > 0 && orphanMoveMatches.length === 0 && <div style={{ marginTop: '6px', opacity: 0.7 }}>일치하는 원가표 상품이 없습니다.</div>}
+                    {orphanMoveMatches.map((target) => {
+                      const targetChans = Object.keys(channelLinks[target] || {});
+                      const overlap = targetChans.filter(c => Object.keys(chans || {}).includes(c));
+                      return (
+                        <div key={target} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '6px' }}>
+                          <span>
+                            {target}
+                            {targetChans.length > 0 && <span style={{ marginLeft: '6px', fontSize: '11px', color: overlap.length ? 'var(--amber)' : 'inherit', opacity: overlap.length ? 1 : 0.7 }}>(이미 연결: {targetChans.map(c => CHANNEL_LABELS[c] || c).join('·')})</span>}
+                          </span>
+                          <button className="tab-icon-btn" disabled={orphanBusy} onClick={() => moveOrphanLink(name, target)}>여기로 옮기기</button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </li>
             ))}
           </ul>

@@ -2601,6 +2601,66 @@ def delete_channel_link(channel: str, product_name: str = Query(...)):
     return {"status": "success"}
 
 
+
+# 🔌 원가표에 없는 이름으로 남은(끊긴) 채널 연결 정리 — 마진산출장부 "원가표에 없는 이름…" 목록의 버튼용
+def _margin_name_set():
+    return {_margin_row_name(r) for r in (current_margin_data or [])} - {""}
+
+
+class ChannelLinkMoveIn(BaseModel):
+    old_name: str
+    new_name: str
+
+
+@app.post("/api/channel-link/move")
+def move_channel_link(payload: ChannelLinkMoveIn):
+    """옛 이름의 채널 연결(쿠팡/네이버/식봄 전부)을 원가표의 다른 행 이름으로 옮기고 옛 기록은 지운다.
+    옮길 행에 이미 연결된 채널이 하나라도 겹치면 덮어쓰지 않고 아무것도 옮기지 않는다."""
+    old = (payload.old_name or "").strip()
+    new = (payload.new_name or "").strip()
+    if not old or not new or old == new:
+        return {"status": "error", "message": "옛 이름과 옮길 행 이름이 필요합니다(서로 달라야 함)."}
+    if new not in _margin_name_set():
+        return {"status": "error", "message": f"'{new}' 행이 원가표에 없습니다."}
+    with _channel_link_lock:
+        links = _load_json_file(CHANNEL_LINK_FILE, {})
+        old_key = old if old in links else next((k for k in links if k.strip() == old), None)
+        src = links.get(old_key) if old_key is not None else None
+        if not src:
+            return {"status": "error", "message": f"'{old}' 이름의 채널 연결이 없습니다."}
+        dst = links.get(new) or {}
+        conflicts = sorted(set(src) & set(dst))
+        if conflicts:
+            return {"status": "conflict", "conflicts": conflicts,
+                    "message": f"'{new}' 행에 이미 연결된 채널이 있어 옮기지 않았습니다."}
+        del links[old_key]
+        links[new] = {**dst, **src}
+        _save_json_file(CHANNEL_LINK_FILE, links)
+    fee_moved = 0
+    try:
+        from fee_analysis import rename_margin_product_in_fee_mapping
+        fee_moved = rename_margin_product_in_fee_mapping(old, new)
+    except Exception as e:
+        print(f"[채널연결 옮기기] 수수료분석 매핑 이전 실패: {e}")
+    return {"status": "success", "moved_channels": sorted(src), "fee_mappings": fee_moved, "data": links[new]}
+
+
+@app.delete("/api/channel-link")
+def delete_orphan_channel_link(product_name: str = Query(...)):
+    """원가표에 없는 이름의 채널 연결 기록을 통째로 지운다. 실수로 살아있는 행의 연결을 지우지 않도록
+    원가표에 있는 이름은 거부한다(그건 채널 연결 모달에서 채널별로 해제)."""
+    name = (product_name or "").strip()
+    if name in _margin_name_set():
+        return {"status": "error", "message": f"'{name}'은 원가표에 있는 행이라 여기서 지울 수 없습니다. 채널 연결 창에서 해제하세요."}
+    with _channel_link_lock:
+        links = _load_json_file(CHANNEL_LINK_FILE, {})
+        key = name if name in links else next((k for k in links if k.strip() == name), None)
+        if key is None:
+            return {"status": "error", "message": "연결된 정보가 없습니다."}
+        removed = sorted(links.pop(key))
+        _save_json_file(CHANNEL_LINK_FILE, links)
+    return {"status": "success", "removed_channels": removed}
+
 class ChannelPriceSyncChange(BaseModel):
     product_name: str
     channel: str
