@@ -55,11 +55,13 @@ const applyGroupMultipliers = (rows) => {
     const base = baseByGroup[groupIdOf(row)];
     if (!base) return row;
     const mult = asMultiplier(row['배수']);
+    const baseMult = asMultiplier(base['배수']); // 기준행도 배수를 자유롭게 지정할 수 있으므로 단위당 원가로 환산 후 곱한다
     let next = row;
     MULTIPLIER_FIELDS.forEach(({ field, autoFlag }) => {
       if (!asBool(row[autoFlag])) return;
       const baseVal = Number(String(base[field] ?? '').replace(/,/g, '').trim()) || 0;
-      const computed = Math.round(baseVal * mult);
+      const unitVal = baseVal / baseMult;
+      const computed = Math.round(unitVal * mult);
       if (next[field] !== computed) next = { ...next, [field]: computed };
     });
     return next;
@@ -72,6 +74,105 @@ const isAutoCalcCell = (row, col) => {
   const mf = MULTIPLIER_FIELDS.find((m) => m.field === pure);
   return !!mf && isGrouped(row) && !isGroupBase(row) && asBool(row[mf.autoFlag]);
 };
+
+// 그룹 편집 모달을 별도 컴포넌트로 분리한 이유: 이름/검색/배수 입력 state를
+// MarginTab 안에 두면 한 글자 칠 때마다 수백 행짜리 메인 테이블 전체가 같이
+// 리렌더링돼서 무거워지고, 그 렉 때문에 한글 조합(IME) 입력이 자꾸 끊겼다.
+// state를 이 컴포넌트 로컬로 내려서 타이핑이 모달 안에서만 리렌더되게 한다.
+function GroupModal({ initialDraft, fullData, onClose, onSave, onUngroup }) {
+  const [draft, setDraft] = useState(initialDraft);
+  const [memberSearch, setMemberSearch] = useState("");
+
+  const toggleGroupMember = (rowId) => {
+    setDraft((d) => {
+      const cur = d.members[rowId] || { included: false, multiplier: 1 };
+      const nextIncluded = !cur.included;
+      const members = { ...d.members, [rowId]: { ...cur, included: nextIncluded } };
+      let baseRowId = d.baseRowId;
+      if (!nextIncluded && baseRowId === rowId) {
+        baseRowId = Object.keys(members).find((id) => members[id].included) || null;
+      }
+      return { ...d, members, baseRowId };
+    });
+  };
+
+  const setGroupMemberMultiplier = (rowId, value) => {
+    setDraft((d) => ({
+      ...d,
+      members: { ...d.members, [rowId]: { ...(d.members[rowId] || { included: true }), included: true, multiplier: value } },
+    }));
+  };
+
+  const setGroupBase = (rowId) => {
+    setDraft((d) => ({
+      ...d,
+      baseRowId: rowId,
+      members: { ...d.members, [rowId]: { ...(d.members[rowId] || { multiplier: 1 }), included: true } },
+    }));
+  };
+
+  return (
+    <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: '16px', width: '100%', maxWidth: '640px', maxHeight: '85vh', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <div style={{ flexShrink: 0, padding: '20px 20px 14px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: '6px' }}><Emoji>👥</Emoji> 상품군 그룹 {draft.originalName ? '편집' : '만들기'}</h3>
+            <p style={{ margin: '4px 0 0 0', fontSize: '13px', color: 'var(--text-3)', wordBreak: 'keep-all', lineHeight: 1.5 }}>
+              기준 행의 매입가를 수정하면 나머지 행의 매입가가 배수만큼 자동 계산됩니다. 저장 후 상단 <strong>확인 및 저장</strong>을 눌러야 서버에 반영됩니다.
+            </p>
+          </div>
+          <button onClick={onClose} className="tab-icon-btn"><Emoji>✕</Emoji></button>
+        </div>
+
+        <div style={{ flexShrink: 0, padding: '0 20px 12px 20px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <label style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-3)' }}>그룹 이름 (상품군)</label>
+          <input type="text" value={draft.name} onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))} placeholder="예: 시사모 열빙어 1kg" style={{ width: '100%', padding: '8px 10px', border: '1px solid var(--border)', borderRadius: '8px', backgroundColor: 'var(--surface-2)', color: 'var(--text)', fontSize: '13px', boxSizing: 'border-box' }} />
+          <input type="text" value={memberSearch} onChange={(e) => setMemberSearch(e.target.value)} placeholder="행 검색 (상품명)" style={{ width: '100%', padding: '8px 10px', border: '1px solid var(--border)', borderRadius: '8px', backgroundColor: 'var(--surface-2)', color: 'var(--text)', fontSize: '13px', boxSizing: 'border-box' }} />
+        </div>
+
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 20px 14px 20px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          {(fullData || []).map((r, i) => {
+            const rid = r['행ID'];
+            const pname = r['온라인 상품명'] || r['상품명'] || `(행 ${i + 1})`;
+            if (memberSearch.trim() && !String(pname).toLowerCase().includes(memberSearch.trim().toLowerCase())) return null;
+            const m = draft.members[rid];
+            const included = !!(m && m.included);
+            const otherGroup = groupIdOf(r) && groupIdOf(r) !== draft.originalName ? groupIdOf(r) : '';
+            const isBase = draft.baseRowId === rid;
+            return (
+              <div key={rid || i} style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'var(--surface-2)', borderRadius: '8px', padding: '8px 10px', opacity: otherGroup && !included ? 0.5 : 1 }}>
+                <input type="checkbox" checked={included} disabled={!!otherGroup && !included} onChange={() => toggleGroupMember(rid)} />
+                <span style={{ flex: 1, minWidth: 0, fontSize: '13px', color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {pname}
+                  {otherGroup && <span style={{ marginLeft: '6px', fontSize: '10px', color: 'var(--text-3)' }}>({otherGroup} 그룹)</span>}
+                </span>
+                {included && (
+                  <>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: 'var(--text-3)', whiteSpace: 'nowrap' }}>
+                      <input type="radio" name="group-base" checked={isBase} onChange={() => setGroupBase(rid)} /> 기준
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '3px' }} title={isBase ? '기준 행의 배수. 실제 최소 단위가 아니어도 됩니다 (예: 10개 묶음을 배수 1로 두고 20개 행을 배수 2로 계산)' : undefined}>
+                      <span style={{ fontSize: '11px', color: 'var(--text-3)' }}>×</span>
+                      <input type="number" min="1" step="1" value={m.multiplier ?? 1} onChange={(e) => setGroupMemberMultiplier(rid, e.target.value === '' ? '' : Number(e.target.value))} style={{ width: '54px', padding: '4px 6px', borderRadius: '6px', textAlign: 'right', border: '1px solid var(--border)', background: 'var(--surface)', color: 'var(--text)', fontSize: '12px' }} />
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div style={{ flexShrink: 0, padding: '14px 20px', borderTop: '1px solid var(--border)', display: 'flex', gap: '10px', alignItems: 'center' }}>
+          {draft.originalName && (
+            <button onClick={() => onUngroup(draft.originalName)} className="tab-icon-btn danger" style={{ flexShrink: 0 }}>그룹 해제</button>
+          )}
+          <button onClick={onClose} className="tab-icon-btn" style={{ flexShrink: 0, marginLeft: 'auto' }}>취소</button>
+          <button onClick={() => onSave(draft)} className="tab-cta-btn" style={{ justifyContent: 'center', background: 'var(--accent)' }}>그룹 저장</button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export default function MarginTab() {
   const [file, setFile] = useState(null);
@@ -132,7 +233,6 @@ export default function MarginTab() {
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   // groupDraft: { name, baseRowId, originalName, members: { [행ID]: { included, multiplier } } }
   const [groupDraft, setGroupDraft] = useState(null);
-  const [groupMemberSearch, setGroupMemberSearch] = useState("");
 
   const fetchChannelLinks = () => {
     fetch(`${API_BASE}/api/channel-link`, { headers: { 'ngrok-skip-browser-warning': '69420' } })
@@ -306,7 +406,7 @@ export default function MarginTab() {
         const alerts = [];
 
         result.data.forEach(item => {
-          if (item.name.includes('스티로폼') || item.name.includes('아이스팩')) return;
+          if (item.name.includes('스티로폼') || item.name.includes('아이스팩') || item.name.includes('택배비')) return;
 
           const currentPrice = Number(String(item.inPrice || '0').replace(/[^0-9]/g, ''));
           const prevPrice = item.prevInPrice !== undefined
@@ -391,6 +491,44 @@ export default function MarginTab() {
 
   // 이제 priceAlerts 자체를 지워버리기 때문에 2중 필터링은 거들 뿐입니다.
   const visibleAlerts = priceAlerts.filter(alert => ackPrices[alert.id] !== alert.newPrice);
+
+  // 🔗 알림 ↔ 원가표 행 연결 모드. 알림 카드의 "원가표에서 수정"으로 들어와서, 해당 행의 매입을
+  // 고쳐 "확인 및 저장"하면 서버가 그 행을 이 E상인 상품에 연결해 기억하고 알림을 확인 처리한다.
+  // 한 번 연결된 행은 이후 연결 모드가 아니어도 매입만 고쳐 저장하면 알림이 자동 처리된다.
+  const [linkingAlert, setLinkingAlert] = useState(null);
+  const [linkRowIds, setLinkRowIds] = useState({ linked: [], candidates: [] });
+  const [linkFilterOn, setLinkFilterOn] = useState(true);
+  const [linkNotice, setLinkNotice] = useState('');
+  const tableSectionRef = useRef(null);
+
+  const startLinking = async (targetAlert) => {
+    setLinkingAlert(targetAlert);
+    setLinkRowIds({ linked: [], candidates: [] });
+    setLinkFilterOn(true);
+    setLinkNotice('');
+    setSearchTerm('');
+    setCurrentPage(1);
+    tableSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    try {
+      const qs = `key=${encodeURIComponent(targetAlert.id)}&name=${encodeURIComponent(targetAlert.name)}`;
+      const res = await fetch(`${API_BASE}/api/margin/esangin-candidates?${qs}`, { headers: { 'ngrok-skip-browser-warning': '69420' } });
+      const data = await res.json();
+      if (data.status === 'success') {
+        const linked = data.linked_row_ids || [];
+        const candidates = data.candidate_row_ids || [];
+        setLinkRowIds({ linked, candidates });
+        if (linked.length === 0 && candidates.length === 0) setLinkFilterOn(false);
+      }
+    } catch (err) {
+      console.error('연결 후보 조회 실패', err);
+      setLinkFilterOn(false);
+    }
+  };
+
+  const cancelLinking = () => {
+    setLinkingAlert(null);
+    setLinkRowIds({ linked: [], candidates: [] });
+  };
 
   const loadInitialData = () => {
     setIsCalculating(true);
@@ -498,7 +636,10 @@ export default function MarginTab() {
         fee_coupang: currentFees.coupang,
         fee_baemin: currentFees.baemin, 
         fee_lotteon: currentFees.lotteon,
-        fee_sikbom: currentFees.sikbom
+        fee_sikbom: currentFees.sikbom,
+        esangin_link: linkingAlert
+          ? { key: linkingAlert.id, name: linkingAlert.name, spec: linkingAlert.spec || '' }
+          : null
       })
     })
     .then(res => res.json())
@@ -510,6 +651,22 @@ export default function MarginTab() {
         const recalculated = recalcFullDataWithFees(source, currentFees);
         setFullData(recalculated);
         setSummaryData(buildSummaryDataFromFull(recalculated));
+
+        // 매입을 수정한 행에 연결된 알림은 서버가 이미 확인 처리함 → 화면에서도 바로 제거
+        const ackedKeys = Array.isArray(data.acked_esangin_keys) ? data.acked_esangin_keys : [];
+        if (ackedKeys.length > 0) {
+          setPriceAlerts(prev => prev.filter(a => !ackedKeys.includes(a.id)));
+        }
+        if (linkingAlert) {
+          if (data.esangin_link_status === 'linked') {
+            setLinkNotice(`✅ "${linkingAlert.name}" 연결을 저장하고 알림을 확인 처리했습니다. 다음부터는 이 행의 매입만 수정해 저장해도 자동 처리됩니다.`);
+            cancelLinking();
+          } else if (data.esangin_link_status === 'no_purchase_change') {
+            setLinkNotice(`⚠️ 매입 값이 바뀐 행이 없어서 "${linkingAlert.name}" 연결이 저장되지 않았습니다. 해당 행의 매입을 수정한 뒤 다시 저장해주세요.`);
+          }
+        } else if (ackedKeys.length > 0) {
+          setLinkNotice(`✅ 연결된 상품의 매입 수정으로 단가 변동 알림 ${ackedKeys.length}건을 확인 처리했습니다.`);
+        }
         fetchPriceAlerts();
 
         const hasPriceChanges = Array.isArray(data.price_changes) && data.price_changes.length > 0;
@@ -708,46 +865,15 @@ export default function MarginTab() {
       members[rowId] = { included: true, multiplier: 1 };
     }
     setGroupDraft({ name: gid, originalName: gid, baseRowId, members });
-    setGroupMemberSearch("");
     setGroupModalOpen(true);
   };
 
   const closeGroupModal = () => {
     setGroupModalOpen(false);
     setGroupDraft(null);
-    setGroupMemberSearch("");
   };
 
-  const toggleGroupMember = (rowId) => {
-    setGroupDraft((d) => {
-      const cur = d.members[rowId] || { included: false, multiplier: 1 };
-      const nextIncluded = !cur.included;
-      const members = { ...d.members, [rowId]: { ...cur, included: nextIncluded } };
-      let baseRowId = d.baseRowId;
-      if (!nextIncluded && baseRowId === rowId) {
-        baseRowId = Object.keys(members).find((id) => members[id].included) || null;
-      }
-      return { ...d, members, baseRowId };
-    });
-  };
-
-  const setGroupMemberMultiplier = (rowId, value) => {
-    setGroupDraft((d) => ({
-      ...d,
-      members: { ...d.members, [rowId]: { ...(d.members[rowId] || { included: true }), included: true, multiplier: value } },
-    }));
-  };
-
-  const setGroupBase = (rowId) => {
-    setGroupDraft((d) => ({
-      ...d,
-      baseRowId: rowId,
-      members: { ...d.members, [rowId]: { ...(d.members[rowId] || { multiplier: 1 }), included: true } },
-    }));
-  };
-
-  const handleSaveGroup = () => {
-    const d = groupDraft;
+  const handleSaveGroup = (d) => {
     if (!d) return;
     const name = (d.name || '').trim();
     const includedIds = Object.keys(d.members).filter((id) => d.members[id].included);
@@ -771,7 +897,7 @@ export default function MarginTab() {
           ...r,
           '그룹ID': name,
           '기준행': isBase ? 'TRUE' : '',
-          '배수': isBase ? 1 : asMultiplier(d.members[rid].multiplier),
+          '배수': asMultiplier(d.members[rid].multiplier),
           '매입_자동계산': isBase ? '' : (prevAuto ? 'TRUE' : ''),
         };
       }
@@ -787,11 +913,10 @@ export default function MarginTab() {
     closeGroupModal();
   };
 
-  const handleUngroupFromModal = () => {
-    const d = groupDraft;
-    if (!d || !d.originalName) { closeGroupModal(); return; }
-    if (!window.confirm(`'${d.originalName}' 그룹을 해제할까요? 구성 행들의 매입가 자동계산이 중단됩니다.`)) return;
-    const newData = clearGroupFields(fullData || [], d.originalName);
+  const handleUngroupFromModal = (originalName) => {
+    if (!originalName) { closeGroupModal(); return; }
+    if (!window.confirm(`'${originalName}' 그룹을 해제할까요? 구성 행들의 매입가 자동계산이 중단됩니다.`)) return;
+    const newData = clearGroupFields(fullData || [], originalName);
     const recalculated = recalcFullDataWithFees(newData, fees);
     setFullData(recalculated);
     setSummaryData(buildSummaryDataFromFull(recalculated));
@@ -966,7 +1091,11 @@ export default function MarginTab() {
   const safeFullData = fullData || [];
   const safeSummaryData = summaryData || [];
 
+  const linkedRowIdSet = new Set(linkRowIds.linked);
+  const linkFocusIds = linkingAlert && linkFilterOn ? [...linkRowIds.linked, ...linkRowIds.candidates] : null;
+
   let processedIndices = safeFullData.reduce((acc, row, idx) => {
+    if (linkFocusIds && !linkFocusIds.includes(row && row['행ID'])) return acc;
     const isMatch = Object.values(row || {}).some(val => String(val).toLowerCase().includes(searchTerm.toLowerCase()));
     if (isMatch) acc.push(idx);
     return acc;
@@ -975,6 +1104,8 @@ export default function MarginTab() {
   processedIndices.sort((idxA, idxB) => {
     const rowA = safeFullData[idxA];
     const rowB = safeFullData[idxB];
+    // 연결 모드(후보만 보기): 이미 연결된 행 → 추천 후보(유사도 높은 순) 순서로 보여준다
+    if (linkFocusIds) return linkFocusIds.indexOf(rowA['행ID']) - linkFocusIds.indexOf(rowB['행ID']);
     const nameA = String(rowA['온라인 상품명'] || rowA['상품명'] || "");
     const nameB = String(rowB['온라인 상품명'] || rowB['상품명'] || "");
     if (sortType === "nameAsc") return nameA.localeCompare(nameB);
@@ -1101,9 +1232,16 @@ export default function MarginTab() {
                     </div>
 
                     <button
+                      onClick={() => startLinking(alert)}
+                      className="tab-icon-btn"
+                      style={{ marginTop: '16px', width: '100%', justifyContent: 'center', display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '8px' }}
+                    >
+                      <Emoji>✏️</Emoji> 원가표에서 수정
+                    </button>
+                    <button
                       onClick={() => handleConfirmAlert(alert)}
                       className="tab-cta-btn"
-                      style={{ marginTop: '16px', width: '100%', background: colorCode, justifyContent: 'center' }}
+                      style={{ marginTop: '8px', width: '100%', background: colorCode, justifyContent: 'center' }}
                     >
                       {isUp ? '인상 확인 완료' : '인하 확인 완료'}
                     </button>
@@ -1143,7 +1281,38 @@ export default function MarginTab() {
         기준 원가(매입+자재비+운송비+마진+택배비)에서 선택한 채널 수수료를 적용한 자동 추천 판매가를 표시합니다.
       </p>
 
-      <div style={{ marginBottom: '14px', padding: '14px', backgroundColor: 'var(--surface)', borderRadius: '16px', display: 'flex', alignItems: 'center', gap: '10px', border: '1px solid var(--border)' }}>
+      {linkingAlert && (
+        <div style={{ marginBottom: '10px', padding: '12px 14px', borderRadius: '12px', border: '1px solid var(--accent)', background: 'color-mix(in srgb, var(--accent) 8%, transparent)', display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '13px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+            <Emoji>🔗</Emoji> <strong>연결 모드:</strong> {linkingAlert.name}
+            {linkingAlert.spec && <span style={{ color: 'var(--text-3)' }}>({linkingAlert.spec})</span>}
+            <span style={{ color: 'var(--text-3)' }}>· E상인 단가 {linkingAlert.oldPrice.toLocaleString()}원 → {linkingAlert.newPrice.toLocaleString()}원</span>
+          </div>
+          <div style={{ color: 'var(--text-2)', wordBreak: 'keep-all' }}>
+            이 상품에 해당하는 행의 <strong>매입</strong>을 수정하고 <strong>확인 및 저장</strong>을 누르면, 그 행이 이 E상인 상품에 연결되고 알림이 확인 처리됩니다.
+            {linkFilterOn
+              ? ` 아래는 이미 연결된 행 ${linkRowIds.linked.length}개 + 이름이 비슷한 추천 후보 ${linkRowIds.candidates.length}개입니다(추천은 틀릴 수 있어요).`
+              : ' 검색창으로 해당 행을 찾아 수정해주세요.'}
+          </div>
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            {(linkRowIds.linked.length + linkRowIds.candidates.length) > 0 && (
+              <button className="tab-icon-btn" onClick={() => { setLinkFilterOn(v => !v); setCurrentPage(1); }}>
+                {linkFilterOn ? '전체 표에서 찾기' : '후보만 보기'}
+              </button>
+            )}
+            <button className="tab-icon-btn" onClick={cancelLinking}>연결 모드 취소</button>
+          </div>
+        </div>
+      )}
+
+      {linkNotice && (
+        <div style={{ marginBottom: '10px', padding: '10px 14px', borderRadius: '12px', border: '1px solid var(--border)', background: 'var(--surface)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '13px' }}>
+          <span style={{ wordBreak: 'keep-all' }}>{linkNotice}</span>
+          <button className="tab-icon-btn" onClick={() => setLinkNotice('')}>닫기</button>
+        </div>
+      )}
+
+      <div ref={tableSectionRef} style={{ marginBottom: '14px', padding: '14px', backgroundColor: 'var(--surface)', borderRadius: '16px', display: 'flex', alignItems: 'center', gap: '10px', border: '1px solid var(--border)' }}>
         <input type="text" placeholder="검색어 입력..." value={searchTerm} onChange={handleSearchChange} style={{ flex: 1, backgroundColor: 'var(--surface-2)', color: 'var(--text)', border: '1px solid var(--border)', padding: '10px', borderRadius: '8px' }} />
       </div>
 
@@ -1199,6 +1368,11 @@ export default function MarginTab() {
                             <button onClick={() => handleDeleteRow(globalIndex)} className="tab-icon-btn danger" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><Emoji>🗑️</Emoji> 삭제</button>
                             <button onClick={() => openLinkModal(productName)} className="tab-icon-btn" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><Emoji>🔗</Emoji> 채널 연결</button>
                             <button onClick={() => openGroupModal(globalIndex)} className="tab-icon-btn" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><Emoji>👥</Emoji> {isGrouped(row) ? '그룹 편집' : '그룹 묶기'}</button>
+                            {linkingAlert && linkFilterOn && (
+                              <span style={{ fontSize: '10px', fontWeight: 700, padding: '2px 6px', borderRadius: '999px', background: 'color-mix(in srgb, var(--accent) 14%, transparent)', color: 'var(--accent)', border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' }}>
+                                {linkedRowIdSet.has(row['행ID']) ? '🔗 연결됨' : '추천 후보'}
+                              </span>
+                            )}
                             {isGrouped(row) && (
                               <span title={`상품군: ${groupIdOf(row)}`} style={{ fontSize: '10px', fontWeight: 700, padding: '2px 6px', borderRadius: '999px', maxWidth: '100px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', background: 'color-mix(in srgb, var(--accent) 14%, transparent)', color: 'var(--accent)', border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' }}>
                                 👥 {groupIdOf(row)} · {isGroupBase(row) ? '기준' : `×${asMultiplier(row['배수'])}`}
@@ -1580,65 +1754,13 @@ export default function MarginTab() {
       )}
 
       {groupModalOpen && groupDraft && (
-        <div onClick={closeGroupModal} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
-          <div onClick={(e) => e.stopPropagation()} style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: '16px', width: '100%', maxWidth: '640px', maxHeight: '85vh', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-            <div style={{ flexShrink: 0, padding: '20px 20px 14px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
-              <div>
-                <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: '6px' }}><Emoji>👥</Emoji> 상품군 그룹 {groupDraft.originalName ? '편집' : '만들기'}</h3>
-                <p style={{ margin: '4px 0 0 0', fontSize: '13px', color: 'var(--text-3)', wordBreak: 'keep-all', lineHeight: 1.5 }}>
-                  기준 행의 매입가를 수정하면 나머지 행의 매입가가 배수만큼 자동 계산됩니다. 저장 후 상단 <strong>확인 및 저장</strong>을 눌러야 서버에 반영됩니다.
-                </p>
-              </div>
-              <button onClick={closeGroupModal} className="tab-icon-btn"><Emoji>✕</Emoji></button>
-            </div>
-
-            <div style={{ flexShrink: 0, padding: '0 20px 12px 20px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <label style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-3)' }}>그룹 이름 (상품군)</label>
-              <input type="text" value={groupDraft.name} onChange={(e) => setGroupDraft((d) => ({ ...d, name: e.target.value }))} placeholder="예: 시사모 열빙어 1kg" style={{ width: '100%', padding: '8px 10px', border: '1px solid var(--border)', borderRadius: '8px', backgroundColor: 'var(--surface-2)', color: 'var(--text)', fontSize: '13px', boxSizing: 'border-box' }} />
-              <input type="text" value={groupMemberSearch} onChange={(e) => setGroupMemberSearch(e.target.value)} placeholder="행 검색 (상품명)" style={{ width: '100%', padding: '8px 10px', border: '1px solid var(--border)', borderRadius: '8px', backgroundColor: 'var(--surface-2)', color: 'var(--text)', fontSize: '13px', boxSizing: 'border-box' }} />
-            </div>
-
-            <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 20px 14px 20px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              {(fullData || []).map((r, i) => {
-                const rid = r['행ID'];
-                const pname = r['온라인 상품명'] || r['상품명'] || `(행 ${i + 1})`;
-                if (groupMemberSearch.trim() && !String(pname).toLowerCase().includes(groupMemberSearch.trim().toLowerCase())) return null;
-                const m = groupDraft.members[rid];
-                const included = !!(m && m.included);
-                const otherGroup = groupIdOf(r) && groupIdOf(r) !== groupDraft.originalName ? groupIdOf(r) : '';
-                const isBase = groupDraft.baseRowId === rid;
-                return (
-                  <div key={rid || i} style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'var(--surface-2)', borderRadius: '8px', padding: '8px 10px', opacity: otherGroup && !included ? 0.5 : 1 }}>
-                    <input type="checkbox" checked={included} disabled={!!otherGroup && !included} onChange={() => toggleGroupMember(rid)} />
-                    <span style={{ flex: 1, minWidth: 0, fontSize: '13px', color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {pname}
-                      {otherGroup && <span style={{ marginLeft: '6px', fontSize: '10px', color: 'var(--text-3)' }}>({otherGroup} 그룹)</span>}
-                    </span>
-                    {included && (
-                      <>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: 'var(--text-3)', whiteSpace: 'nowrap' }}>
-                          <input type="radio" name="group-base" checked={isBase} onChange={() => setGroupBase(rid)} /> 기준
-                        </label>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
-                          <span style={{ fontSize: '11px', color: 'var(--text-3)' }}>×</span>
-                          <input type="number" min="1" step="1" value={isBase ? 1 : (m.multiplier ?? 1)} disabled={isBase} onChange={(e) => setGroupMemberMultiplier(rid, e.target.value === '' ? '' : Number(e.target.value))} style={{ width: '54px', padding: '4px 6px', borderRadius: '6px', textAlign: 'right', border: '1px solid var(--border)', background: 'var(--surface)', color: 'var(--text)', fontSize: '12px', opacity: isBase ? 0.5 : 1 }} />
-                        </div>
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            <div style={{ flexShrink: 0, padding: '14px 20px', borderTop: '1px solid var(--border)', display: 'flex', gap: '10px', alignItems: 'center' }}>
-              {groupDraft.originalName && (
-                <button onClick={handleUngroupFromModal} className="tab-icon-btn danger" style={{ flexShrink: 0 }}>그룹 해제</button>
-              )}
-              <button onClick={closeGroupModal} className="tab-icon-btn" style={{ flexShrink: 0, marginLeft: 'auto' }}>취소</button>
-              <button onClick={handleSaveGroup} className="tab-cta-btn" style={{ justifyContent: 'center', background: 'var(--accent)' }}>그룹 저장</button>
-            </div>
-          </div>
-        </div>
+        <GroupModal
+          initialDraft={groupDraft}
+          fullData={fullData}
+          onClose={closeGroupModal}
+          onSave={handleSaveGroup}
+          onUngroup={handleUngroupFromModal}
+        />
       )}
     </div>
   );
