@@ -2378,8 +2378,28 @@ def _search_channel_candidates(product_name, products, name_key, id_key, limit=5
     return [c for _, c in scored[:limit]]
 
 
+# 채널 연결 후보 검색용 상품 목록 캐시(10분). 검색 한 번에 네이버(380개, 4페이지)+쿠팡 전체 목록을
+# 매번 다시 받느라 ~11초 걸려서(2026-12-04 prod 실측) 붙였다. 빈 목록(토큰 실패 등)은 캐시하지 않는다.
+# 방금 등록한 상품이 안 보일 땐 모달의 "새로고침"(refresh=true)으로 캐시를 무시한다.
+_CHANNEL_PRODUCTS_TTL = 600
+_channel_products_cache = {}  # channel -> (fetched_at, items)
+_channel_products_lock = Lock()
+
+
+def _cached_channel_products(channel, fetch, refresh=False):
+    with _channel_products_lock:
+        hit = _channel_products_cache.get(channel)
+    if not refresh and hit and time.time() - hit[0] < _CHANNEL_PRODUCTS_TTL:
+        return hit[1]
+    items = fetch() or []
+    if items:
+        with _channel_products_lock:
+            _channel_products_cache[channel] = (time.time(), items)
+    return items
+
+
 @app.get("/api/channel-link/search")
-def search_channel_link(product_name: str = Query(...)):
+def search_channel_link(product_name: str = Query(...), refresh: bool = Query(False)):
     product_name = (product_name or "").strip()
     if not product_name:
         return {"status": "error", "message": "product_name은 비어있으면 안 됩니다."}
@@ -2388,7 +2408,8 @@ def search_channel_link(product_name: str = Query(...)):
 
     try:
         candidates["coupang"] = _search_channel_candidates(
-            product_name, coupang_api.get_coupang_products(), "sellerProductName", "sellerProductId"
+            product_name, _cached_channel_products("coupang", coupang_api.get_coupang_products, refresh),
+            "sellerProductName", "sellerProductId"
         )
     except Exception as e:
         print(f"[채널연결] 쿠팡 상품 검색 실패: {e}")
@@ -2396,7 +2417,8 @@ def search_channel_link(product_name: str = Query(...)):
 
     try:
         candidates["naver"] = _search_channel_candidates(
-            product_name, naver_api.get_my_products(), "name", "channelProductNo"
+            product_name, _cached_channel_products("naver", naver_api.get_my_products, refresh),
+            "name", "channelProductNo"
         )
     except Exception as e:
         print(f"[채널연결] 네이버 상품 검색 실패: {e}")
@@ -2406,7 +2428,7 @@ def search_channel_link(product_name: str = Query(...)):
         # 가격 반영(update_sikbom_price)이 goodsId를 받으므로 상품 목록 API(/v1/goods)에서 goodsId로 연결한다.
         # (예전 코드는 미구현 함수 get_sikbom_stock_by_product_name()을 불러서 항상 빈 결과였음)
         candidates["sikbom"] = _search_channel_candidates(
-            product_name, sikbom_api.get_sikbom_products(), "goodsName", "goodsId"
+            product_name, sikbom_api.get_sikbom_products(refresh=refresh), "goodsName", "goodsId"
         )
     except NotImplementedError:
         candidates["sikbom"] = []  # 식봄 공식 API 미연동 — apis/sikbom_api.py 참고
@@ -2414,7 +2436,7 @@ def search_channel_link(product_name: str = Query(...)):
         print(f"[채널연결] 식봄 상품 검색 실패: {e}")
         candidates["sikbom"] = []
 
-    return {"status": "success", "keyword_used": product_name, "candidates": candidates}
+    return {"status": "success", "keyword_used": product_name, "refreshed": refresh, "candidates": candidates}
 
 
 class ChannelLinkIn(BaseModel):

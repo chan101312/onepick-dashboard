@@ -138,7 +138,7 @@ _SIKBOM_PRODUCTS_CACHE = {"at": 0.0, "items": None}
 _SIKBOM_PRODUCTS_TTL = 600  # 10분 — 주문 내역 3개월치를 훑는 데 ~7초 걸려서(2026-12-04 prod 실측) 연속 검색 시 재사용
 
 
-def get_sikbom_products():
+def get_sikbom_products(refresh=False):
     """식봄 상품 목록(goodsId, goodsName). 채널 연결(가격 자동반영) 후보 검색용.
     식봄 API엔 상품 목록 조회가 없다 — GET /v1/goods는 405 Method Not Allowed(2026-12-04 prod 실측),
     /v1/goods/{id} 단건 조회·수정만 있음. 그래서 최근 3개월 주문 내역을 이름 필터 없이 훑어
@@ -146,10 +146,11 @@ def get_sikbom_products():
     import time as _time
     now = _time.time()
     cached = _SIKBOM_PRODUCTS_CACHE["items"]
-    if cached is not None and now - _SIKBOM_PRODUCTS_CACHE["at"] < _SIKBOM_PRODUCTS_TTL:
+    if not refresh and cached is not None and now - _SIKBOM_PRODUCTS_CACHE["at"] < _SIKBOM_PRODUCTS_TTL:
         return cached
     items = search_sikbom_products_by_name(None)
-    _SIKBOM_PRODUCTS_CACHE.update(at=now, items=items)
+    if items:  # 조회 실패(빈 목록)는 캐시하지 않는다
+        _SIKBOM_PRODUCTS_CACHE.update(at=now, items=items)
     return items
 
 

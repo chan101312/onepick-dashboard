@@ -152,10 +152,11 @@ export default function MarginTab() {
   };
 
   // productName: 실제로 연결 대상인 상품명(고정) / keyword: 채널 후보 검색에 쓸 검색어(재검색 시 바뀜)
-  const runChannelSearch = (productName, keyword) => {
+  // refresh=true면 서버의 채널 상품 목록 캐시(10분)를 무시하고 다시 조회한다 — 방금 등록한 상품이 안 보일 때용.
+  const runChannelSearch = (productName, keyword, refresh = false) => {
     setLinkCandidates(null);
     setLinkLoading(true);
-    fetch(`${API_BASE}/api/channel-link/search?product_name=${encodeURIComponent(keyword)}`, {
+    fetch(`${API_BASE}/api/channel-link/search?product_name=${encodeURIComponent(keyword)}${refresh ? '&refresh=true' : ''}`, {
       headers: { 'ngrok-skip-browser-warning': '69420' }
     })
       .then(res => res.json())
@@ -181,13 +182,13 @@ export default function MarginTab() {
     setSelectedCandidates(computeInitialSelection(productName));
   };
 
-  const handleSearchCandidates = () => {
+  const handleSearchCandidates = (refresh = false) => {
     const keyword = searchKeyword.trim();
     if (!keyword) {
       alert('검색어를 입력해주세요.');
       return;
     }
-    runChannelSearch(linkModalProduct, keyword);
+    runChannelSearch(linkModalProduct, keyword, refresh === true);
   };
 
   const closeLinkModal = () => {
@@ -1352,8 +1353,17 @@ export default function MarginTab() {
                 placeholder="검색어를 바꿔서 후보를 다시 찾아보세요 (특히 식봄)"
                 style={{ flex: 1, padding: '8px 10px', border: '1px solid var(--border)', borderRadius: '8px', backgroundColor: 'var(--surface-2)', color: 'var(--text)', fontSize: '13px', boxSizing: 'border-box' }}
               />
-              <button onClick={handleSearchCandidates} disabled={linkLoading} className="tab-icon-btn" style={{ whiteSpace: 'nowrap' }}>
+              <button onClick={() => handleSearchCandidates()} disabled={linkLoading} className="tab-icon-btn" style={{ whiteSpace: 'nowrap' }}>
                 <Emoji>🔍</Emoji> 검색
+              </button>
+              <button
+                onClick={() => handleSearchCandidates(true)}
+                disabled={linkLoading}
+                className="tab-icon-btn"
+                style={{ whiteSpace: 'nowrap' }}
+                title="상품 목록은 10분간 저장해두고 씁니다. 방금 등록한 상품이 안 보이면 눌러서 채널에서 다시 불러오세요."
+              >
+                <Emoji>🔄</Emoji> 새로고침
               </button>
             </div>
 
