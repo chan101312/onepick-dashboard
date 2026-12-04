@@ -435,8 +435,148 @@ async def update_margin(request: Request):
         df = pd.DataFrame(current_margin_data)
         df = clean_dataframe(df)
         df.to_csv(MARGIN_FILE_PATH, index=False, encoding='utf-8-sig')
-        return {"status": "success", "price_changes": price_changes}
+
+        # 매입 단가 변동 알림 연동 — 단가표 저장은 이미 끝났으므로 여기서 실패해도 저장 자체는 성공으로 둔다.
+        esangin_result = {"acked_esangin_keys": [], "esangin_link_status": None}
+        try:
+            esangin_result = _sync_esangin_links_on_margin_save(old_rows, new_rows, data.get("esangin_link"))
+        except Exception as e:
+            print(f"[매입알림연동] 연결/확인 처리 실패(단가표 저장은 완료됨): {e}")
+        return {"status": "success", "price_changes": price_changes, **esangin_result}
     except Exception as e: return {"status": "error", "message": str(e)}
+
+
+# ==========================================
+# 🔗 원가표 행 ↔ E상인 상품 연결 (매입 단가 변동 알림 자동 확인용)
+# 원가표(온라인 상품명)와 알림(E상인명_규격)은 이름이 서로 달라 자동 매칭이 안 되고, 토큰 유사도로
+# 붙이면 31/40↔51/60, 2L↔3L처럼 틀린 연결이 많다(2026-09-30 prod 알림 41건 실측). 그래서 사람이
+# 알림 카드의 "원가표에서 수정"으로 한 번 연결해두면 기억해두고, 이후엔 연결된 행의 매입을 수정해
+# 저장하기만 해도 그 알림을 확인 처리한다. 값 일치는 보지 않는다 — E상인 단가(팩/kg)와 원가표
+# 매입(판매 단위)은 단위가 달라서 같아질 일이 거의 없다.
+# 파일 구조: {"E상인명_규격": {"name", "spec", "row_ids": [행ID, ...], "updated_at"}}
+# online.csv 컬럼으로 두지 않는 이유: 표에 노출되고, 단가표를 재업로드하면 통째로 사라지기 때문.
+# ==========================================
+MARGIN_ESANGIN_LINK_FILE = "margin_esangin_links.json"
+_margin_esangin_link_lock = Lock()
+
+
+def _margin_row_id(row):
+    """유효한 행ID만 문자열로 반환. 과거 데이터에 행ID가 0/빈값으로 남은 행이 있어서(프론트는
+    이런 행에 불러올 때마다 새 ID를 발급한다) 그런 값은 없는 것으로 본다."""
+    rid = str((row or {}).get("행ID", "") or "").strip()
+    return "" if rid in ("", "0", "0.0", "nan", "None") else rid
+
+
+def _margin_purchase_changed_row_ids(old_rows, new_rows):
+    """저장 전후로 '매입' 값이 실제로 바뀐 행의 행ID 집합. 이전 행은 행ID로 찾고, 행ID가 없거나
+    새로 발급된 행은 온라인 상품명(이전 파일에서 유일한 경우만)으로 찾는다. 이전 행을 못 찾는
+    신규 행은 '수정'이 아니므로 제외. 그룹(그룹ID)은 기준행 매입이 배수로 나머지 행에 전파되는
+    구조라, 그룹 안 한 행이라도 바뀌면 같은 그룹 전체를 바뀐 것으로 본다."""
+    def name_of(row):
+        return str(row.get("온라인 상품명") or row.get("상품명") or "").strip()
+
+    def purchase_of(row):
+        try:
+            return float(str(row.get("매입", "") or 0).replace(",", ""))
+        except (TypeError, ValueError):
+            return None
+
+    old_by_id = {}
+    name_counts = Counter(name_of(r) for r in old_rows)
+    old_by_name = {}
+    for r in old_rows:
+        rid = _margin_row_id(r)
+        if rid:
+            old_by_id[rid] = r
+        n = name_of(r)
+        if n and name_counts[n] == 1:
+            old_by_name[n] = r
+
+    changed = set()
+    for r in new_rows:
+        rid = _margin_row_id(r)
+        if not rid:
+            continue
+        old = old_by_id.get(rid) or old_by_name.get(name_of(r))
+        if old is None:
+            continue
+        if purchase_of(old) != purchase_of(r):
+            changed.add(rid)
+
+    def group_of(row):
+        g = str(row.get("그룹ID", "") or "").strip()
+        return "" if g in ("0", "nan", "None") else g
+
+    changed_groups = {group_of(r) for r in new_rows if _margin_row_id(r) in changed} - {""}
+    if changed_groups:
+        for r in new_rows:
+            rid = _margin_row_id(r)
+            if rid and group_of(r) in changed_groups:
+                changed.add(rid)
+    return changed
+
+
+def _sync_esangin_links_on_margin_save(old_rows, new_rows, esangin_link):
+    """1) 연결 모드(esangin_link={key,name,spec})로 저장했으면 이번에 매입이 바뀐 행들을 그 E상인
+    상품에 연결해 기억한다. 2) 이번에 매입이 바뀐 행에 연결된 E상인 상품의 알림을 전부 현재
+    단가로 확인(ack) 처리한다 — 기존 '확인 완료' 버튼과 같은 저장 방식이라, 단가가 또 바뀌면
+    알림이 다시 뜬다."""
+    import datetime
+    changed = _margin_purchase_changed_row_ids(old_rows, new_rows)
+    link_status = None
+
+    with _margin_esangin_link_lock:
+        links = _load_json_file(MARGIN_ESANGIN_LINK_FILE, {})
+        if isinstance(esangin_link, dict) and str(esangin_link.get("key", "")).strip():
+            if changed:
+                key = str(esangin_link["key"]).strip()
+                entry = links.setdefault(key, {
+                    "name": str(esangin_link.get("name", "")).strip(),
+                    "spec": str(esangin_link.get("spec", "") or "").strip(),
+                    "row_ids": [],
+                })
+                entry["row_ids"] = sorted(set(entry.get("row_ids", [])) | changed)
+                entry["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                _save_json_file(MARGIN_ESANGIN_LINK_FILE, links)
+                link_status = "linked"
+            else:
+                link_status = "no_purchase_change"
+
+    keys_to_ack = [k for k, e in links.items() if changed & set(e.get("row_ids", []))]
+    acked = []
+    if keys_to_ack:
+        with _price_tracker_lock:
+            price_tracker = _load_price_tracker()
+            for k in keys_to_ack:
+                if k in price_tracker:
+                    price_tracker[k]["ack"] = price_tracker[k].get("current")
+                    acked.append(k)
+            if acked:
+                with open(PRICE_TRACKER_FILE, "w", encoding="utf-8") as f:
+                    json.dump(price_tracker, f, ensure_ascii=False, indent=2)
+
+    return {"acked_esangin_keys": acked, "esangin_link_status": link_status}
+
+
+@app.get("/api/margin/esangin-candidates")
+def get_margin_esangin_candidates(key: str = Query(...), name: str = Query(...)):
+    """알림 카드 '원가표에서 수정'용 — 이 E상인 상품에 이미 연결된 행 + 이름 토큰이 겹치는 후보 행.
+    후보는 추천일 뿐 자동 연결하지 않는다(사람이 매입을 고쳐 저장해야 연결됨)."""
+    links = _load_json_file(MARGIN_ESANGIN_LINK_FILE, {})
+    linked_ids = list((links.get(key.strip()) or {}).get("row_ids", []))
+
+    tokens_a = _tokenize_product_name(name)
+    scored = []
+    for row in current_margin_data or []:
+        rid = _margin_row_id(row)
+        if not rid or rid in linked_ids:
+            continue
+        row_name = str(row.get("온라인 상품명") or row.get("상품명") or "")
+        pairs, total = _token_match_score(tokens_a, _tokenize_product_name(row_name))
+        if pairs:
+            scored.append((len(pairs), total, rid))
+    scored.sort(key=lambda t: (-t[0], -t[1]))
+    return {"status": "success", "linked_row_ids": linked_ids, "candidate_row_ids": [rid for _, _, rid in scored[:8]]}
 
 # ==========================================
 # 🏷️ 5. 네이버 API 관련
@@ -2263,9 +2403,11 @@ def search_channel_link(product_name: str = Query(...)):
         candidates["naver"] = []
 
     try:
-        stock_by_name = sikbom_api.get_sikbom_stock_by_product_name()
-        sikbom_products = [{"id": name, "name": name} for name in stock_by_name.keys()]
-        candidates["sikbom"] = _search_channel_candidates(product_name, sikbom_products, "name", "id")
+        # 가격 반영(update_sikbom_price)이 goodsId를 받으므로 상품 목록 API(/v1/goods)에서 goodsId로 연결한다.
+        # (예전 코드는 미구현 함수 get_sikbom_stock_by_product_name()을 불러서 항상 빈 결과였음)
+        candidates["sikbom"] = _search_channel_candidates(
+            product_name, sikbom_api.get_sikbom_products(), "goodsName", "goodsId"
+        )
     except NotImplementedError:
         candidates["sikbom"] = []  # 식봄 공식 API 미연동 — apis/sikbom_api.py 참고
     except Exception as e:

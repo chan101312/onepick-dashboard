@@ -134,44 +134,28 @@ def get_sikbom_stock_by_product_name():
     )
 
 
-def get_sikbom_products():
-    """식봄 등록 상품 목록(goodsId, goodsName) 조회. 채널 연결(가격 자동반영) 기능에서
-    상품명 검색용으로 쓴다. 문서상 /v1/goods가 목록 조회 엔드포인트로 확인됨."""
-    if not is_configured():
-        raise RuntimeError("SIKBOM_API_KEY / SIKBOM_API_SECRET이 설정되지 않았습니다.")
+_SIKBOM_PRODUCTS_CACHE = {"at": 0.0, "items": None}
+_SIKBOM_PRODUCTS_TTL = 600  # 10분 — 주문 내역 3개월치를 훑는 데 ~7초 걸려서(2026-12-04 prod 실측) 연속 검색 시 재사용
 
-    path_only = "/v1/goods"
-    products = []
-    page = 1
-    while True:
-        headers = _sikbom_headers("GET", path_only)  # 매 요청마다 서명 새로 생성(타임스탬프 종속)
-        res = requests.get(
-            f"{SIKBOM_ENDPOINT}{path_only}",
-            headers=headers,
-            params={"page": page, "size": 100},
-            timeout=15,
-        )
-        if res.status_code != 200:
-            print(f"[식봄 상품조회] 목록 조회 실패 (page={page}): HTTP {res.status_code} — {res.text[:300]}")
-            break
-        data = res.json()
-        content = data.get("content", [])
-        if not content:
-            break
-        for item in content:
-            products.append({
-                "goodsId": item.get("goodsId"),
-                "goodsName": str(item.get("goodsName", "")).strip(),
-            })
-        total_pages = data.get("totalPages", 1)
-        if page >= total_pages:
-            break
-        page += 1
-    return products
+
+def get_sikbom_products():
+    """식봄 상품 목록(goodsId, goodsName). 채널 연결(가격 자동반영) 후보 검색용.
+    식봄 API엔 상품 목록 조회가 없다 — GET /v1/goods는 405 Method Not Allowed(2026-12-04 prod 실측),
+    /v1/goods/{id} 단건 조회·수정만 있음. 그래서 최근 3개월 주문 내역을 이름 필터 없이 훑어
+    goodsId를 모은다(2026-12-04 기준 6회 호출, 85개). 이 기간에 안 팔린 상품은 후보에 안 나온다."""
+    import time as _time
+    now = _time.time()
+    cached = _SIKBOM_PRODUCTS_CACHE["items"]
+    if cached is not None and now - _SIKBOM_PRODUCTS_CACHE["at"] < _SIKBOM_PRODUCTS_TTL:
+        return cached
+    items = search_sikbom_products_by_name(None)
+    _SIKBOM_PRODUCTS_CACHE.update(at=now, items=items)
+    return items
 
 
 def search_sikbom_products_by_name(keyword, months_back=3):
-    """상품 목록 조회 API가 없어서, 최근 N개월 주문 내역(goodsName 포함검색 지원)에서
+    """keyword=None이면 이름 필터 없이 전체를 모은다(get_sikbom_products가 사용).
+    상품 목록 조회 API가 없어서, 최근 N개월 주문 내역(goodsName 포함검색 지원)에서
     goodsId를 역으로 찾아내는 우회 방식. 채널 연결(가격 자동반영) 시 후보 검색용으로만 쓴다
     — 이 기간 안에 한 번도 안 팔린 신상품은 이 방법으로 못 찾는 한계가 있다.
     식봄 API는 조회 기간을 한 번에 최대 31일까지만 허용해서(OI_REQ_2001 에러),
@@ -194,10 +178,11 @@ def search_sikbom_products_by_name(keyword, months_back=3):
             params = {
                 "fromDate": f"{window_start.isoformat()}T00:00",
                 "toDate": f"{window_end.isoformat()}T23:59",
-                "goodsName": keyword,
                 "page": page,
                 "size": 100,
             }
+            if keyword:
+                params["goodsName"] = keyword
             res = requests.get(f"{SIKBOM_ENDPOINT}{path_only}", headers=headers, params=params, timeout=15)
             if res.status_code != 200:
                 print(f"[식봄 상품검색] 조회 실패 ({window_start}~{window_end}, page={page}): HTTP {res.status_code} — {res.text[:300]}")
