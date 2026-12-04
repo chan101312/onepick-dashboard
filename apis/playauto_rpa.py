@@ -276,7 +276,14 @@ if __name__ == "__main__":
         try:
             print("\n📡 대시보드 서버로 데이터 전송 중...")
             headers = {'ngrok-skip-browser-warning': '69420'}
+            try:
+                import config  # /api/* 는 API 키 인증 필요 (server.py require_api_key)
+                headers['X-API-Key'] = str(getattr(config, "DASHBOARD_API_KEY", "") or "")
+            except ImportError:
+                pass
             res = requests.post(API_URL, json=orders, headers=headers)
+            if res.status_code == 401:
+                print("🚨 서버가 API 키를 거부했습니다(401) — config.py의 DASHBOARD_API_KEY를 확인하세요.")
             if res.status_code == 200:
                 print("✅ 서버 전송 대성공!! 대시보드를 확인하세요! 🚀")
         except Exception as e:

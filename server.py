@@ -55,6 +55,35 @@ app.include_router(customer_loyalty_router)
 app.include_router(frozen_shipping_router)
 
 
+# ==========================================
+# 🔐 API 키 인증 — /api/* 전체. 키는 config.py의 DASHBOARD_API_KEY, 요청 헤더 X-API-Key로 받는다.
+# 백엔드가 Cloudflare 터널로 공개돼 있고 프론트(Vercel) 보호로는 데이터가 안 막혀서 붙였다(2026-12-04).
+# - 키가 config에 없으면 열어두지 않고 전부 503으로 막는다(fail closed).
+# - IP(127.0.0.1)로 예외를 두지 않는다: 터널 요청도 cloudflared를 거쳐 로컬에서 들어오기 때문.
+# - CORS 미들웨어보다 "먼저" 등록해야 안쪽에서 돌아서, 401 응답에도 CORS 헤더가 붙어
+#   브라우저(프론트)가 401을 실제로 볼 수 있다. preflight(OPTIONS)는 CORS가 먼저 응답한다.
+# ==========================================
+import hmac
+try:
+    import config as _config
+    DASHBOARD_API_KEY = str(getattr(_config, "DASHBOARD_API_KEY", "") or "").strip()
+except ImportError:
+    DASHBOARD_API_KEY = ""
+if not DASHBOARD_API_KEY:
+    print("🚨 [API 인증] config.py에 DASHBOARD_API_KEY가 없어 모든 /api 요청을 503으로 막습니다.")
+
+
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    if request.url.path.startswith("/api") and request.method != "OPTIONS":
+        if not DASHBOARD_API_KEY:
+            return JSONResponse({"status": "error", "message": "서버에 API 키가 설정되지 않았습니다."}, status_code=503)
+        given = request.headers.get("x-api-key", "")
+        if not given or not hmac.compare_digest(given.encode("utf-8"), DASHBOARD_API_KEY.encode("utf-8")):
+            return JSONResponse({"status": "error", "message": "API 키가 없거나 올바르지 않습니다."}, status_code=401)
+    return await call_next(request)
+
+
 # React와 통신 허가
 app.add_middleware(
     CORSMiddleware,

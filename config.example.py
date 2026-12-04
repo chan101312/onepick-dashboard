@@ -36,3 +36,10 @@ COUPANG_SECRET_KEY = "YOUR_COUPANG_SECRET_KEY"
 # -------------------------
 LOTTEON_OPENAPI_KEY = "YOUR_LOTTEON_OPENAPI_KEY"
 
+# -------------------------
+# 대시보드 API 키 (/api/* 전체 인증, 요청 헤더 X-API-Key)
+# 생성 예: python -c "import secrets; print(secrets.token_urlsafe(32))"
+# 비어 있으면 서버가 모든 /api 요청을 503으로 막는다.
+# -------------------------
+DASHBOARD_API_KEY = ""
+
